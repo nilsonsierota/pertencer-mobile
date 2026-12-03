@@ -151,12 +151,16 @@ export const DevotionalService = {
       const now = new Date();
       now.setHours(now.getHours() - 4);
       const today = now.toISOString().split("T")[0];
+      const tomorrowDate = new Date(`${today}T00:00:00.000Z`);
+      tomorrowDate.setUTCDate(tomorrowDate.getUTCDate() + 1);
+      const tomorrow = tomorrowDate.toISOString().split("T")[0];
 
       let todayBookId: string | null = null;
       const todayChaptersSnap = await getDocsWithTimeout(
         query(
           collection(db, "chapters"),
           where("devotionalDate", ">=", today),
+          where("devotionalDate", "<", tomorrow),
           orderBy("devotionalDate", "asc"),
           limit(50)
         )
