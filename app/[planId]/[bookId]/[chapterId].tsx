@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { useRouter, useLocalSearchParams } from "expo-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "../../../src/context/AuthContext";
 import { DevotionalService } from "../../../src/services/devotional.service";
 import { BibleService, BIBLE_VERSIONS } from "../../../src/services/bible.service";
@@ -10,7 +11,7 @@ import * as Sharing from "expo-sharing";
 import { View, Text, TextInput, Pressable, ScrollView, ActivityIndicator, Alert, StyleSheet, KeyboardAvoidingView, Platform, Image, Modal, TouchableOpacity } from "react-native";
 import { WebView } from "react-native-webview";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type { BibleVersion, ChapterData } from "../../../src/types";
+import type { BibleVersion, Book, ChapterData } from "../../../src/types";
 
 const questions = [
   "VOCÊ VIU O AGIR DE DEUS NESSE CAPÍTULO?",
@@ -33,6 +34,7 @@ export default function QuestionsPage() {
   const chapterId = params.chapterId;
 
   const { user } = useAuth();
+  const queryClient = useQueryClient();
   const [answers, setAnswers] = useState<string[]>(Array(6).fill(""));
   const [isDone, setIsDone] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -90,6 +92,21 @@ export default function QuestionsPage() {
       } else {
         await DevotionalService.saveUserDevotional({ userId: user.uid, chapterId, bookId, answerOne: answers[0], answerTwo: answers[1], answerThree: answers[2], answerFour: answers[3], answerFive: answers[4], answerSix: answers[5], done: isDone });
       }
+      const wasDone = existing?.done || false;
+      const doneDelta = Number(isDone) - Number(wasDone);
+      queryClient.setQueryData<Book[]>(["books", planId, user.uid], currentBooks =>
+        currentBooks?.map(book => {
+          if (book.id !== bookId || doneDelta === 0) return book;
+          const doneChapters = Math.max(0, (book.doneChapters || 0) + doneDelta);
+          return {
+            ...book,
+            doneChapters,
+            donePercentage: book.totalChapters > 0
+              ? Math.round((doneChapters / book.totalChapters) * 100)
+              : 0,
+          };
+        })
+      );
       Alert.alert("Sucesso", "Meditação salva!");
       router.replace("/(tabs)");
     } catch (e) { Alert.alert("Erro", "Falha ao salvar"); }

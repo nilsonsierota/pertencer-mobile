@@ -64,6 +64,9 @@ export interface UserBookProgress {
   bookId: string;
   doneCount: number;
   totalCount: number;
+  doneChapterIds?: string[];
+  doneChapterIdsVersion?: number;
+  doneChapterIdsSyncedAt?: string;
   updatedAt: string;
   syncedAt?: string;
 }
