@@ -12,20 +12,25 @@ export default function BuscarPage() {
   const { user, loading: authLoading } = useAuth();
   const router = useRouter();
   const [searchTerm, setSearchTerm] = useState("");
-  const [hasSearched, setHasSearched] = useState(false);
+  const [submittedSearchTerm, setSubmittedSearchTerm] = useState("");
 
   useEffect(() => {
     if (!authLoading && !user) router.replace("/(auth)/login");
   }, [authLoading, user]);
 
   const { data, isLoading: searching } = useQuery<{ results: SearchResult[]; total: number }>({
-    queryKey: ["search", user?.uid, searchTerm],
-    enabled: !!user && !!searchTerm && searchTerm.length >= 3 && hasSearched,
-    queryFn: () => DevotionalService.searchUserDevotionals(user!.uid, searchTerm),
+    queryKey: ["search", user?.uid, submittedSearchTerm],
+    enabled: !!user && submittedSearchTerm.length >= 3,
+    queryFn: () => DevotionalService.searchUserDevotionals(user!.uid, submittedSearchTerm),
   });
 
   const handleSearch = () => {
-    if (searchTerm.length >= 3) setHasSearched(true);
+    if (searchTerm.trim().length >= 3) setSubmittedSearchTerm(searchTerm.trim());
+  };
+
+  const handleSearchTermChange = (text: string) => {
+    setSearchTerm(text);
+    setSubmittedSearchTerm("");
   };
 
   const handleResultClick = (result: SearchResult) => {
@@ -51,18 +56,18 @@ export default function BuscarPage() {
             placeholder="Digite pelo menos 3 caracteres..."
             placeholderTextColor="#9CA3AF"
             value={searchTerm}
-            onChangeText={(text) => { setSearchTerm(text); if (text.length < 3) setHasSearched(false); }}
+            onChangeText={handleSearchTermChange}
             onSubmitEditing={handleSearch}
             style={styles.input}
             returnKeyType="search"
           />
-          <Pressable onPress={handleSearch} disabled={searchTerm.length < 3 || searching} style={[styles.button, (searchTerm.length < 3 || searching) && styles.buttonDisabled]}>
+          <Pressable onPress={handleSearch} disabled={searchTerm.trim().length < 3 || searching} style={[styles.button, (searchTerm.trim().length < 3 || searching) && styles.buttonDisabled]}>
             <Text style={styles.buttonText}>{searching ? "Buscando..." : "Buscar"}</Text>
           </Pressable>
         </View>
 
         {searching && <View style={styles.loadingContainer}><Image source={require("../../assets/Logo. 25 [GIF].gif")} style={{ width: 60, height: 60 }} /></View>}
-        {!searching && hasSearched && total === 0 && <Text style={styles.noResults}>Nenhum resultado para "{searchTerm}"</Text>}
+        {!searching && submittedSearchTerm.length >= 3 && total === 0 && <Text style={styles.noResults}>Nenhum resultado para &quot;{submittedSearchTerm}&quot;</Text>}
         {total > 0 && (
           <ScrollView style={styles.results} keyboardShouldPersistTaps="handled">
             <Text style={styles.resultsCount}>{total} resultado(s)</Text>
@@ -70,7 +75,7 @@ export default function BuscarPage() {
               <Pressable key={`${result.chapterId}-${result.answerField}-${index}`} onPress={() => handleResultClick(result)} style={styles.resultItem}>
                 <Text style={styles.resultTitle}>{result.bookTitle} - Capítulo {result.chapterNumber}</Text>
                 <Text style={styles.resultPlan}>{result.planName}</Text>
-                <Text style={styles.resultText}>"{result.matchedText}"</Text>
+                <Text style={styles.resultText}>&quot;{result.matchedText}&quot;</Text>
               </Pressable>
             ))}
           </ScrollView>

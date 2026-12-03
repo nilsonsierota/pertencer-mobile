@@ -11,6 +11,10 @@ import {
   getDoc,
   setDoc,
   limit,
+  getCountFromServer,
+  runTransaction,
+  arrayUnion,
+  arrayRemove,
   Query,
   QuerySnapshot,
 } from "firebase/firestore";
@@ -21,12 +25,17 @@ function normalizeDone(value: unknown): boolean {
 }
 
 async function getDocsWithTimeout<T>(q: Query<T>, timeoutMs = 30000): Promise<QuerySnapshot<T>> {
-  return Promise.race([
-    getDocs(q),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`Firestore query timed out after ${timeoutMs}ms`)), timeoutMs)
-    ),
-  ]);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      getDocs(q),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(`Firestore query timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 }
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
@@ -35,6 +44,84 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
     chunks.push(arr.slice(i, i + size));
   }
   return chunks;
+}
+
+function hasFreshDoneChapterIds(progress: Record<string, any> | null | undefined): boolean {
+  return progress?.doneChapterIdsVersion === 1 &&
+    Array.isArray(progress.doneChapterIds) &&
+    progress.doneChapterIdsSyncedAt === progress.updatedAt;
+}
+
+async function getUserDevotionalsForChapterIds(userId: string, chapterIds: string[]) {
+  const uniqueChapterIds = [...new Set(chapterIds)];
+  if (uniqueChapterIds.length === 0) return [];
+
+  const snapshots = await Promise.all(
+    chunkArray(uniqueChapterIds, 30).map(chapterIdChunk =>
+      getDocsWithTimeout(
+        query(
+          collection(db!, "userDevotionals"),
+          where("userId", "==", userId),
+          where("chapterId", "in", chapterIdChunk)
+        )
+      )
+    )
+  );
+
+  return snapshots.flatMap(snapshot => snapshot.docs);
+}
+
+async function syncUserBookProgress(
+  userId: string,
+  bookId: string,
+  chapterIds: string[],
+  totalCount: number,
+  initialProgress: UserBookProgress | null
+): Promise<UserBookProgress> {
+  const progressRef = doc(db!, "userBookProgress", `${userId}_${bookId}`);
+  let currentProgress = initialProgress as (UserBookProgress & Record<string, any>) | null;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (hasFreshDoneChapterIds(currentProgress)) return currentProgress as UserBookProgress;
+
+    const baselineUpdatedAt = currentProgress?.updatedAt || null;
+    const userDevotionals = await getUserDevotionalsForChapterIds(userId, chapterIds);
+    const doneChapterIds = [...new Set(
+      userDevotionals
+        .filter((devotional: any) => normalizeDone(devotional.data().done))
+        .map((devotional: any) => devotional.data().chapterId as string)
+    )];
+    const syncedAt = new Date().toISOString();
+    const progress: UserBookProgress = {
+      id: `${userId}_${bookId}`,
+      userId,
+      bookId,
+      doneCount: Math.max(doneChapterIds.length, currentProgress?.doneCount || 0),
+      totalCount,
+      doneChapterIds,
+      doneChapterIdsVersion: 1,
+      doneChapterIdsSyncedAt: syncedAt,
+      updatedAt: syncedAt,
+      syncedAt,
+    };
+
+    const result = await runTransaction(db!, async transaction => {
+      const latestSnapshot = await transaction.get(progressRef);
+      const latestProgress = latestSnapshot.exists() ? latestSnapshot.data() : null;
+      if ((latestProgress?.updatedAt || null) !== baselineUpdatedAt) {
+        return { committed: false, progress: latestProgress };
+      }
+
+      transaction.set(progressRef, progress, { merge: true });
+      return { committed: true, progress };
+    });
+
+    if (result.committed) return progress;
+    currentProgress = result.progress as (UserBookProgress & Record<string, any>) | null;
+  }
+
+  if (!currentProgress) throw new Error("Não foi possível sincronizar o progresso do livro.");
+  return currentProgress as UserBookProgress;
 }
 
 export const DevotionalService = {
@@ -64,12 +151,16 @@ export const DevotionalService = {
       const now = new Date();
       now.setHours(now.getHours() - 4);
       const today = now.toISOString().split("T")[0];
+      const tomorrowDate = new Date(`${today}T00:00:00.000Z`);
+      tomorrowDate.setUTCDate(tomorrowDate.getUTCDate() + 1);
+      const tomorrow = tomorrowDate.toISOString().split("T")[0];
 
       let todayBookId: string | null = null;
       const todayChaptersSnap = await getDocsWithTimeout(
         query(
           collection(db, "chapters"),
           where("devotionalDate", ">=", today),
+          where("devotionalDate", "<", tomorrow),
           orderBy("devotionalDate", "asc"),
           limit(50)
         )
@@ -82,82 +173,42 @@ export const DevotionalService = {
         todayBookId = todayChapter.data().bookId;
       }
 
-      const donePerBook = new Map<string, number>();
-      const userDevotionalsSnap = await getDocsWithTimeout(
-        query(collection(db, "userDevotionals"), where("userId", "==", userId))
+      const progressSnapshots = await Promise.all(
+        bookIds.map(bookId => getDoc(doc(db!, "userBookProgress", `${userId}_${bookId}`)))
       );
-
-      const legacyDevotionals: { chapterId: string }[] = [];
-      for (const d of userDevotionalsSnap.docs) {
-        if (!normalizeDone(d.data().done)) continue;
-        const bId = d.data().bookId;
-        if (bId) {
-          donePerBook.set(bId, (donePerBook.get(bId) || 0) + 1);
-        } else {
-          legacyDevotionals.push({ chapterId: d.data().chapterId });
+      const progressByBookId = new Map<string, UserBookProgress>();
+      progressSnapshots.forEach((progressSnapshot, index) => {
+        if (progressSnapshot.exists()) {
+          progressByBookId.set(bookIds[index], {
+            ...progressSnapshot.data(),
+            id: progressSnapshot.id,
+          } as UserBookProgress);
         }
-      }
+      });
 
-      if (legacyDevotionals.length > 0) {
-        const chapterIds = [...new Set(legacyDevotionals.map(d => d.chapterId))];
-        const chapterToBook = new Map<string, string>();
-
-        const chunks = chunkArray(chapterIds, 30);
-        const snapshots = await Promise.all(
-          chunks.map(chunk =>
-            getDocsWithTimeout(
-              query(collection(db!, "chapters"), where("__name__", "in", chunk))
-            )
-          )
+      const booksNeedingCount = bookDocs.filter((bookDoc, index) => {
+        const progressTotal = progressByBookId.get(bookIds[index])?.totalCount;
+        const storedTotal = (bookDoc.data() as Book).totalChapters;
+        return !(typeof progressTotal === "number" && progressTotal > 0) &&
+          !(typeof storedTotal === "number" && storedTotal > 0);
+      });
+      const chapterCounts = await Promise.all(booksNeedingCount.map(async bookDoc => {
+        const countSnapshot = await getCountFromServer(
+          query(collection(db!, "chapters"), where("bookId", "==", bookDoc.id))
         );
+        return [bookDoc.id, countSnapshot.data().count] as const;
+      }));
+      const countByBookId = new Map(chapterCounts);
 
-        for (const snap of snapshots) {
-          for (const d of snap.docs) {
-            chapterToBook.set(d.id, d.data().bookId);
-          }
-        }
-
-        for (const ld of legacyDevotionals) {
-          const bId = chapterToBook.get(ld.chapterId);
-          if (bId && bookIds.includes(bId)) {
-            donePerBook.set(bId, (donePerBook.get(bId) || 0) + 1);
-          }
-        }
-      }
-
-      const books = await Promise.all(bookDocs.map(async (bookDoc) => {
+      return bookDocs.map((bookDoc, index) => {
         const bookId = bookDoc.id;
         const bookData = bookDoc.data() as Book;
-        const progressRef = doc(db!, "userBookProgress", `${userId}_${bookId}`);
-        const progressSnap = await getDoc(progressRef);
-        const needsSync = !progressSnap.exists() || !(progressSnap.data() as UserBookProgress)?.syncedAt;
-
-        let doneCount = 0;
-        let totalCount = 0;
-
-        if (needsSync) {
-          const chaptersSnap = await getDocsWithTimeout(
-            query(collection(db!, "chapters"), where("bookId", "==", bookId))
-          );
-          totalCount = chaptersSnap.size;
-          doneCount = donePerBook.get(bookId) || 0;
-          await setDoc(progressRef, {
-            userId,
-            bookId,
-            doneCount,
-            totalCount,
-            updatedAt: new Date().toISOString(),
-            syncedAt: new Date().toISOString(),
-          });
-        } else {
-          const progress = progressSnap.data();
-          doneCount = progress.doneCount || 0;
-          totalCount = progress.totalCount || 0;
-        }
-
-        const donePercentage = totalCount > 0
-          ? Math.round((doneCount / totalCount) * 100)
-          : 0;
+        const progress = progressByBookId.get(bookId);
+        const doneCount = progress?.doneCount || 0;
+        const progressTotal = progress?.totalCount;
+        const totalCount = (typeof progressTotal === "number" && progressTotal > 0
+          ? progressTotal
+          : bookData.totalChapters) || countByBookId.get(bookId) || 0;
 
         return {
           ...bookData,
@@ -165,11 +216,9 @@ export const DevotionalService = {
           isToday: bookId === todayBookId,
           totalChapters: totalCount,
           doneChapters: doneCount,
-          donePercentage,
+          donePercentage: totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0,
         } as Book;
-      }));
-
-      return books;
+      });
     } catch (e) {
       console.error("Erro ao buscar livros:", e);
       return [];
@@ -187,15 +236,19 @@ export const DevotionalService = {
       now.setHours(now.getHours() - 4);
       const today = now.toISOString().split("T")[0];
 
-      const userDevotionalsSnap = await getDocsWithTimeout(
-        query(collection(db, "userDevotionals"), where("userId", "==", userId))
+      const progressRef = doc(db, "userBookProgress", `${userId}_${bookId}`);
+      const progressSnapshot = await getDoc(progressRef);
+      const initialProgress = progressSnapshot.exists()
+        ? { ...progressSnapshot.data(), id: progressSnapshot.id } as UserBookProgress
+        : null;
+      const progress = await syncUserBookProgress(
+        userId,
+        bookId,
+        chaptersSnap.docs.map(chapterDoc => chapterDoc.id),
+        chaptersSnap.size,
+        initialProgress
       );
-
-      const doneChaptersSet = new Set(
-        userDevotionalsSnap.docs
-          .filter(d => normalizeDone(d.data().done))
-          .map(d => d.data().chapterId)
-      );
+      const doneChaptersSet = new Set(progress.doneChapterIds || []);
 
       return chaptersSnap.docs.map(d => {
         const data = d.data();
@@ -258,41 +311,39 @@ export const DevotionalService = {
     data: Omit<UserDevotional, "id" | "createdAt" | "updatedAt">
   ): Promise<string> {
     if (!db) throw new Error("Firestore not initialized");
-    const newDoc = await addDoc(collection(db, "userDevotionals"), {
-      ...data,
-      done: normalizeDone(data.done),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+    const userDevotionalRef = doc(collection(db, "userDevotionals"));
+    const progressRef = data.bookId
+      ? doc(db, "userBookProgress", `${data.userId}_${data.bookId}`)
+      : null;
+    const now = new Date().toISOString();
+    const done = normalizeDone(data.done);
+
+    await runTransaction(db, async transaction => {
+      const progressSnapshot = progressRef ? await transaction.get(progressRef) : null;
+      const progressData = progressSnapshot?.exists() ? progressSnapshot.data() : null;
+      const summaryIsFresh = hasFreshDoneChapterIds(progressData);
+      transaction.set(userDevotionalRef, { ...data, done, createdAt: now, updatedAt: now });
+
+      if (!progressRef) return;
+      transaction.set(progressRef, {
+        id: progressRef.id,
+        userId: data.userId,
+        bookId: data.bookId,
+        doneCount: (progressData?.doneCount || 0) + (done ? 1 : 0),
+        totalCount: progressData?.totalCount || 0,
+        ...(summaryIsFresh
+          ? {
+              ...(done ? { doneChapterIds: arrayUnion(data.chapterId) } : {}),
+              doneChapterIdsVersion: 1,
+              doneChapterIdsSyncedAt: now,
+            }
+          : {}),
+        updatedAt: now,
+        syncedAt: now,
+      }, { merge: true });
     });
 
-    if (data.bookId && normalizeDone(data.done)) {
-      const progressId = `${data.userId}_${data.bookId}`;
-      const progressRef = doc(db, "userBookProgress", progressId);
-      const progressSnap = await getDoc(progressRef);
-
-      if (progressSnap.exists()) {
-        const currentDoneCount = progressSnap.data().doneCount || 0;
-        await updateDoc(progressRef, {
-          doneCount: currentDoneCount + 1,
-          updatedAt: new Date().toISOString(),
-          syncedAt: new Date().toISOString(),
-        });
-      } else {
-        const chaptersSnap = await getDocsWithTimeout(
-          query(collection(db, "chapters"), where("bookId", "==", data.bookId))
-        );
-        await setDoc(progressRef, {
-          userId: data.userId,
-          bookId: data.bookId,
-          doneCount: 1,
-          totalCount: chaptersSnap.size,
-          updatedAt: new Date().toISOString(),
-          syncedAt: new Date().toISOString(),
-        });
-      }
-    }
-
-    return newDoc.id;
+    return userDevotionalRef.id;
   },
 
   async updateUserDevotional(
@@ -300,57 +351,66 @@ export const DevotionalService = {
     updates: Partial<Omit<UserDevotional, "id" | "createdAt">>
   ): Promise<void> {
     if (!db) throw new Error("Firestore not initialized");
-    const userDevotionalDoc = doc(db, "userDevotionals", id);
-    const oldDocSnap = await getDoc(userDevotionalDoc);
-    const oldData = oldDocSnap.exists() ? oldDocSnap.data() : null;
-
+    const userDevotionalRef = doc(db, "userDevotionals", id);
     const normalizedUpdates = {
       ...updates,
       ...(updates.done !== undefined ? { done: normalizeDone(updates.done) } : {}),
     };
+    const now = new Date().toISOString();
 
-    await updateDoc(userDevotionalDoc, {
-      ...normalizedUpdates,
-      updatedAt: new Date().toISOString(),
-    });
+    await runTransaction(db, async transaction => {
+      const userDevotionalSnapshot = await transaction.get(userDevotionalRef);
+      if (!userDevotionalSnapshot.exists()) throw new Error("Devocional do usuário não encontrado.");
 
-    if (updates.bookId && updates.done !== undefined) {
-      const normalizedNewDone = normalizeDone(updates.done);
-      const normalizedOldDone = normalizeDone(oldData?.done);
-      const progressId = `${updates.userId}_${updates.bookId}`;
-      const progressRef = doc(db, "userBookProgress", progressId);
-      const progressSnap = await getDoc(progressRef);
+      const oldData = userDevotionalSnapshot.data();
+      const oldBookId = oldData.bookId as string | undefined;
+      const newBookId = updates.bookId || oldBookId;
+      const oldDone = normalizeDone(oldData.done);
+      const newDone = updates.done === undefined ? oldDone : normalizeDone(updates.done);
+      const chapterId = updates.chapterId || oldData.chapterId;
+      const affectedBookIds = [...new Set([oldBookId, newBookId].filter(Boolean))] as string[];
+      const progressSnapshots = await Promise.all(
+        affectedBookIds.map(bookId =>
+          transaction.get(doc(db!, "userBookProgress", `${oldData.userId}_${bookId}`))
+        )
+      );
+      const progressByBookId = new Map(affectedBookIds.map((bookId, index) => [
+        bookId,
+        progressSnapshots[index].exists() ? progressSnapshots[index].data() : null,
+      ]));
 
-      if (progressSnap.exists()) {
-        const currentDoneCount = progressSnap.data().doneCount || 0;
+      transaction.update(userDevotionalRef, { ...normalizedUpdates, updatedAt: now });
 
-        if (!normalizedOldDone && normalizedNewDone) {
-          await updateDoc(progressRef, {
-            doneCount: currentDoneCount + 1,
-            updatedAt: new Date().toISOString(),
-            syncedAt: new Date().toISOString(),
-          });
-        } else if (normalizedOldDone && !normalizedNewDone) {
-          await updateDoc(progressRef, {
-            doneCount: Math.max(0, currentDoneCount - 1),
-            updatedAt: new Date().toISOString(),
-            syncedAt: new Date().toISOString(),
-          });
+      for (const bookId of affectedBookIds) {
+        const progressRef = doc(db!, "userBookProgress", `${oldData.userId}_${bookId}`);
+        const progressData = progressByBookId.get(bookId);
+        const summaryIsFresh = hasFreshDoneChapterIds(progressData);
+        let doneCount = progressData?.doneCount || 0;
+        const wasDoneInBook = oldBookId === bookId && oldDone;
+        const isDoneInBook = newBookId === bookId && newDone;
+        if (wasDoneInBook && !isDoneInBook) doneCount = Math.max(0, doneCount - 1);
+        if (!wasDoneInBook && isDoneInBook) doneCount += 1;
+
+        const summaryUpdates: Record<string, any> = {};
+        if (summaryIsFresh && chapterId && wasDoneInBook && !isDoneInBook) {
+          summaryUpdates.doneChapterIds = arrayRemove(chapterId);
+        } else if (summaryIsFresh && chapterId && !wasDoneInBook && isDoneInBook) {
+          summaryUpdates.doneChapterIds = arrayUnion(chapterId);
         }
-      } else if (normalizedNewDone) {
-        const chaptersSnap = await getDocsWithTimeout(
-          query(collection(db, "chapters"), where("bookId", "==", updates.bookId))
-        );
-        await setDoc(progressRef, {
-          userId: updates.userId,
-          bookId: updates.bookId,
-          doneCount: 1,
-          totalCount: chaptersSnap.size,
-          updatedAt: new Date().toISOString(),
-          syncedAt: new Date().toISOString(),
-        });
+        if (summaryIsFresh) summaryUpdates.doneChapterIdsSyncedAt = now;
+
+        transaction.set(progressRef, {
+          id: progressRef.id,
+          userId: oldData.userId,
+          bookId,
+          doneCount,
+          totalCount: progressData?.totalCount || 0,
+          ...(summaryIsFresh ? { ...summaryUpdates, doneChapterIdsVersion: 1 } : {}),
+          updatedAt: now,
+          syncedAt: now,
+        }, { merge: true });
       }
-    }
+    });
   },
 
   async getUserDevotional(userId: string, chapterId: string): Promise<UserDevotional | null> {

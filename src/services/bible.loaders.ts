@@ -1,6 +1,3 @@
-// GENERATED FILE - Do not edit. Run `node scripts/generate-bible-loaders.js` to regenerate.
-// Total entries: 4710
-
 type LoaderResult = {
   book: string;
   bookName: string;

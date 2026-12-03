@@ -1,12 +1,13 @@
 "use client";
 
 import { useRouter, useLocalSearchParams } from "expo-router";
+import { useEffect } from "react";
 import { useAuth } from "../../../src/context/AuthContext";
 import { DevotionalService } from "../../../src/services/devotional.service";
-import type { Chapter } from "../../../src/types";
+import type { Book, Chapter } from "../../../src/types";
 import { View, Text, ScrollView, Pressable, StyleSheet } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loading } from "../../../src/components/Loading";
 
 export default function ChapterListPage() {
@@ -17,6 +18,7 @@ export default function ChapterListPage() {
   const planId = params.planId;
   const bookId = params.bookId;
   const { user, loading: authLoading } = useAuth();
+  const queryClient = useQueryClient();
 
   const { data: chapters = [], isLoading } = useQuery<Chapter[]>({
     queryKey: ["chapters", bookId, user?.uid],
@@ -26,6 +28,22 @@ export default function ChapterListPage() {
     retry: false,
     queryFn: () => DevotionalService.getChapters(bookId, user!.uid),
   });
+
+  useEffect(() => {
+    if (!user?.uid || !bookId || chapters.length === 0) return;
+    const doneCount = chapters.filter(chapter => chapter.done).length;
+    queryClient.setQueryData<Book[]>(["books", planId, user.uid], currentBooks =>
+      currentBooks?.map(book => book.id === bookId
+        ? {
+            ...book,
+            doneChapters: doneCount,
+            donePercentage: book.totalChapters > 0
+              ? Math.round((doneCount / book.totalChapters) * 100)
+              : 0,
+          }
+        : book)
+    );
+  }, [bookId, chapters, planId, queryClient, user?.uid]);
 
   if (authLoading || isLoading) {
     return <Loading />;
