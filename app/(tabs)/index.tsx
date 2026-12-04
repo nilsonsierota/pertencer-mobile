@@ -33,8 +33,9 @@ export default function PlanListPage() {
   }, [authLoading, user, router]);
 
   const { data: plans = [], isLoading } = useQuery<Plan[]>({
-    queryKey: ["plans"],
+    queryKey: ["plans", user?.uid],
     enabled: !!user && !authLoading,
+    staleTime: 5 * 60 * 1000,
     queryFn: () => DevotionalService.getPlans(),
   });
 

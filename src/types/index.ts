@@ -23,6 +23,7 @@ export interface Book {
   createdAt: string;
   updatedAt: string;
   isToday: boolean;
+  catalogChapterCount?: number;
   totalChapters: number;
   doneChapters: number;
   donePercentage: number;
@@ -71,12 +72,20 @@ export interface UserBookProgress {
   syncedAt?: string;
 }
 
+export interface DevotionalProgressSnapshot {
+  bookId: string;
+  doneCount: number;
+  totalCount: number;
+  doneChapterIds?: string[];
+}
+
 export interface Plan {
   id: string;
   name: string;
   createdAt: string;
   updatedAt: string;
   active: boolean;
+  order?: number;
 }
 
 export interface SearchResult {

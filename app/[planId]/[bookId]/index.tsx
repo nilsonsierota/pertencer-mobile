@@ -4,6 +4,7 @@ import { useRouter, useLocalSearchParams } from "expo-router";
 import { useEffect } from "react";
 import { useAuth } from "../../../src/context/AuthContext";
 import { DevotionalService } from "../../../src/services/devotional.service";
+import { getDevotionalStaleTime } from "../../../src/services/devotional-cache";
 import type { Book, Chapter } from "../../../src/types";
 import { View, Text, ScrollView, Pressable, StyleSheet } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -23,7 +24,7 @@ export default function ChapterListPage() {
   const { data: chapters = [], isLoading } = useQuery<Chapter[]>({
     queryKey: ["chapters", bookId, user?.uid],
     enabled: !!user?.uid && !!bookId && !authLoading,
-    staleTime: 1000 * 60 * 60 * 24,
+    staleTime: query => getDevotionalStaleTime(query.state.dataUpdatedAt),
     gcTime: 1000 * 60 * 60 * 24,
     retry: false,
     queryFn: () => DevotionalService.getChapters(bookId, user!.uid),
@@ -31,18 +32,20 @@ export default function ChapterListPage() {
 
   useEffect(() => {
     if (!user?.uid || !bookId || chapters.length === 0) return;
+    const booksKey = ["books", planId, user.uid];
+    const booksState = queryClient.getQueryState<Book[]>(booksKey);
+    const book = booksState?.data?.find(entry => entry.id === bookId);
     const doneCount = chapters.filter(chapter => chapter.done).length;
-    queryClient.setQueryData<Book[]>(["books", planId, user.uid], currentBooks =>
-      currentBooks?.map(book => book.id === bookId
+    if (!book || doneCount <= book.doneChapters) return;
+    queryClient.setQueryData<Book[]>(booksKey, currentBooks => currentBooks?.map(entry =>
+      entry.id === bookId
         ? {
-            ...book,
+            ...entry,
             doneChapters: doneCount,
-            donePercentage: book.totalChapters > 0
-              ? Math.round((doneCount / book.totalChapters) * 100)
-              : 0,
+            donePercentage: entry.totalChapters > 0 ? Math.round((doneCount / entry.totalChapters) * 100) : 0,
           }
-        : book)
-    );
+        : entry
+    ), { updatedAt: booksState?.dataUpdatedAt });
   }, [bookId, chapters, planId, queryClient, user?.uid]);
 
   if (authLoading || isLoading) {

@@ -1,4 +1,7 @@
 import { db } from "./firebase";
+import { getCachedCatalog, type CatalogRecords } from "./catalog.client";
+import { getTodayDateKey } from "./devotional-cache";
+import type { QueryClient } from "@tanstack/react-query";
 import {
   collection,
   doc,
@@ -17,8 +20,43 @@ import {
   arrayRemove,
   Query,
   QuerySnapshot,
+  type QueryDocumentSnapshot,
 } from "firebase/firestore";
-import type { Banner, Book, Chapter, User, UserDevotional, UserBookProgress, SearchResult, Plan } from "../types";
+import type {
+  Banner, Book, Chapter, DevotionalProgressSnapshot, User, UserDevotional, UserBookProgress, SearchResult, Plan,
+} from "../types";
+
+export const devotionalAnswerFields = [
+  "answerOne", "answerTwo", "answerThree", "answerFour", "answerFive", "answerSix",
+] as const;
+
+type SearchableDevotional = Pick<UserDevotional, "chapterId" | typeof devotionalAnswerFields[number]>;
+const searchStaleTime = 5 * 60 * 1000;
+const searchResultLimit = 10;
+
+function catalogRows<T>(snapshot: { docs: QueryDocumentSnapshot[] }): T[] {
+  return snapshot.docs.map(entry => ({ ...entry.data(), id: entry.id }) as T);
+}
+
+function isCatalogChapterCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+async function getTodayCatalog(today: string): Promise<CatalogRecords["today"][]> {
+  const shared = await getCachedCatalog("today");
+  if (shared) return shared;
+  const tomorrow = new Date(`${today}T00:00:00.000Z`);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  return catalogRows(await getDocsWithTimeout(
+    query(
+      collection(db!, "chapters"),
+      where("devotionalDate", ">=", today),
+      where("devotionalDate", "<", tomorrow.toISOString().slice(0, 10)),
+      orderBy("devotionalDate", "asc"),
+      limit(50)
+    )
+  ));
+}
 
 function normalizeDone(value: unknown): boolean {
   return value === true || value === "true" || value === 1;
@@ -46,10 +84,37 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
   return chunks;
 }
 
-function hasFreshDoneChapterIds(progress: Record<string, any> | null | undefined): boolean {
+function hasFreshDoneChapterIds(progress: Partial<UserBookProgress> | null | undefined): boolean {
   return progress?.doneChapterIdsVersion === 1 &&
     Array.isArray(progress.doneChapterIds) &&
+    typeof progress.updatedAt === "string" &&
     progress.doneChapterIdsSyncedAt === progress.updatedAt;
+}
+
+function progressSnapshot(
+  bookId: string,
+  progress: Partial<UserBookProgress> | null | undefined
+): DevotionalProgressSnapshot {
+  return {
+    bookId,
+    doneCount: progress?.doneCount || 0,
+    totalCount: progress?.totalCount || 0,
+    doneChapterIds: hasFreshDoneChapterIds(progress) ? progress?.doneChapterIds : undefined,
+  };
+}
+
+async function getSearchMetadata<T>(
+  cache: QueryClient, userId: string, collectionName: string, id: string
+): Promise<T | null> {
+  if (typeof id !== "string" || !id || id === "." || id === ".." || id.includes("/")) return null;
+  return cache.fetchQuery({
+    queryKey: ["search", userId, "metadata", collectionName, id],
+    staleTime: searchStaleTime,
+    queryFn: async () => {
+      const snapshot = await getDoc(doc(db!, collectionName, id));
+      return snapshot.exists() ? snapshot.data() as T : null;
+    },
+  });
 }
 
 async function getUserDevotionalsForChapterIds(userId: string, chapterIds: string[]) {
@@ -128,9 +193,12 @@ export const DevotionalService = {
   async getPlans(): Promise<Plan[]> {
     try {
       if (!db) return [];
-      const ref = collection(db, "plan");
-      const snap = await getDocsWithTimeout(query(ref));
-      return snap.docs.map(d => ({ id: d.id, ...d.data() } as Plan));
+      const plans = await getCachedCatalog("plans") ??
+        catalogRows<Plan>(await getDocsWithTimeout(query(collection(db, "plan"))));
+      return plans.sort((a, b) =>
+        (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER) ||
+        String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""))
+      );
     } catch (e) {
       console.error("Erro ao buscar planos:", e);
       return [];
@@ -140,85 +208,44 @@ export const DevotionalService = {
   async getBooks(userId: string, planId: string): Promise<Book[]> {
     try {
       if (!db) return [];
-      const booksSnap = await getDocsWithTimeout(
-        query(collection(db, "books"), where("planId", "==", planId), orderBy("createdAt", "asc"))
-      );
-      if (booksSnap.empty) return [];
+      const books = await getCachedCatalog("books", planId) ??
+        catalogRows<CatalogRecords["books"]>(await getDocsWithTimeout(
+          query(collection(db, "books"), where("planId", "==", planId), orderBy("createdAt", "asc"))
+        ));
+      if (!books.length) return [];
 
-      const bookDocs = booksSnap.docs;
-      const bookIds = bookDocs.map(d => d.id);
+      const today = getTodayDateKey();
+      const bookIds = new Set(books.map(book => book.id));
+      const [todayChapters, progressSnapshots] = await Promise.all([
+        getTodayCatalog(today),
+        Promise.all(books.map(book => getDoc(doc(db!, "userBookProgress", `${userId}_${book.id}`)))),
+      ]);
+      const todayBookId = todayChapters.find(chapter =>
+        chapter.devotionalDate?.split("T")[0] === today && bookIds.has(chapter.bookId)
+      )?.bookId;
 
-      const now = new Date();
-      now.setHours(now.getHours() - 4);
-      const today = now.toISOString().split("T")[0];
-      const tomorrowDate = new Date(`${today}T00:00:00.000Z`);
-      tomorrowDate.setUTCDate(tomorrowDate.getUTCDate() + 1);
-      const tomorrow = tomorrowDate.toISOString().split("T")[0];
-
-      let todayBookId: string | null = null;
-      const todayChaptersSnap = await getDocsWithTimeout(
-        query(
-          collection(db, "chapters"),
-          where("devotionalDate", ">=", today),
-          where("devotionalDate", "<", tomorrow),
-          orderBy("devotionalDate", "asc"),
-          limit(50)
-        )
-      );
-      const todayChapter = todayChaptersSnap.docs.find(d => {
-        const chapterDate = d.data().devotionalDate?.split("T")[0];
-        return chapterDate === today && bookIds.includes(d.data().bookId);
-      });
-      if (todayChapter) {
-        todayBookId = todayChapter.data().bookId;
-      }
-
-      const progressSnapshots = await Promise.all(
-        bookIds.map(bookId => getDoc(doc(db!, "userBookProgress", `${userId}_${bookId}`)))
-      );
-      const progressByBookId = new Map<string, UserBookProgress>();
-      progressSnapshots.forEach((progressSnapshot, index) => {
-        if (progressSnapshot.exists()) {
-          progressByBookId.set(bookIds[index], {
-            ...progressSnapshot.data(),
-            id: progressSnapshot.id,
-          } as UserBookProgress);
-        }
-      });
-
-      const booksNeedingCount = bookDocs.filter((bookDoc, index) => {
-        const progressTotal = progressByBookId.get(bookIds[index])?.totalCount;
-        const storedTotal = (bookDoc.data() as Book).totalChapters;
-        return !(typeof progressTotal === "number" && progressTotal > 0) &&
-          !(typeof storedTotal === "number" && storedTotal > 0);
-      });
-      const chapterCounts = await Promise.all(booksNeedingCount.map(async bookDoc => {
-        const countSnapshot = await getCountFromServer(
-          query(collection(db!, "chapters"), where("bookId", "==", bookDoc.id))
-        );
-        return [bookDoc.id, countSnapshot.data().count] as const;
-      }));
-      const countByBookId = new Map(chapterCounts);
-
-      return bookDocs.map((bookDoc, index) => {
-        const bookId = bookDoc.id;
-        const bookData = bookDoc.data() as Book;
-        const progress = progressByBookId.get(bookId);
+      return await Promise.all(books.map(async (book, index): Promise<Book> => {
+        const snapshot = progressSnapshots[index];
+        const progress = snapshot.exists() ? snapshot.data() as UserBookProgress : undefined;
         const doneCount = progress?.doneCount || 0;
-        const progressTotal = progress?.totalCount;
-        const totalCount = (typeof progressTotal === "number" && progressTotal > 0
-          ? progressTotal
-          : bookData.totalChapters) || countByBookId.get(bookId) || 0;
+        const catalogCount = isCatalogChapterCount(book.catalogChapterCount)
+          ? book.catalogChapterCount
+          : undefined;
+        const legacyTotal = [progress?.totalCount, book.totalChapters]
+          .find(total => isCatalogChapterCount(total) && total > 0);
+        const totalCount = catalogCount ?? legacyTotal ?? (await getCountFromServer(
+          query(collection(db!, "chapters"), where("bookId", "==", book.id))
+        )).data().count;
 
         return {
-          ...bookData,
-          id: bookId,
-          isToday: bookId === todayBookId,
+          ...book,
+          catalogChapterCount: catalogCount,
+          isToday: book.id === todayBookId,
           totalChapters: totalCount,
           doneChapters: doneCount,
           donePercentage: totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0,
-        } as Book;
-      });
+        };
+      }));
     } catch (e) {
       console.error("Erro ao buscar livros:", e);
       return [];
@@ -228,34 +255,32 @@ export const DevotionalService = {
   async getChapters(bookId: string, userId: string): Promise<Chapter[]> {
     try {
       if (!db) return [];
-      const chaptersSnap = await getDocsWithTimeout(
-        query(collection(db, "chapters"), where("bookId", "==", bookId), orderBy("number", "asc"))
-      );
-
-      const now = new Date();
-      now.setHours(now.getHours() - 4);
-      const today = now.toISOString().split("T")[0];
-
       const progressRef = doc(db, "userBookProgress", `${userId}_${bookId}`);
       const progressSnapshot = await getDoc(progressRef);
       const initialProgress = progressSnapshot.exists()
         ? { ...progressSnapshot.data(), id: progressSnapshot.id } as UserBookProgress
         : null;
+      const shared = hasFreshDoneChapterIds(initialProgress) ? await getCachedCatalog("chapters", bookId) : null;
+      const chapters = shared ?? catalogRows<CatalogRecords["chapters"]>(await getDocsWithTimeout(
+        query(collection(db, "chapters"), where("bookId", "==", bookId), orderBy("number", "asc"))
+      ));
+      if (!chapters.length) return [];
+
       const progress = await syncUserBookProgress(
         userId,
         bookId,
-        chaptersSnap.docs.map(chapterDoc => chapterDoc.id),
-        chaptersSnap.size,
+        chapters.map(chapter => chapter.id),
+        chapters.length,
         initialProgress
       );
       const doneChaptersSet = new Set(progress.doneChapterIds || []);
 
-      return chaptersSnap.docs.map(d => {
-        const data = d.data();
-        const isToday = data.devotionalDate?.split("T")[0] === today;
-        const done = doneChaptersSet.has(d.id);
-        return { id: d.id, ...data, isToday, done } as Chapter;
-      });
+      const today = getTodayDateKey();
+      return chapters.map(chapter => ({
+        ...chapter,
+        isToday: chapter.devotionalDate?.split("T")[0] === today,
+        done: doneChaptersSet.has(chapter.id),
+      }));
     } catch (e) {
       console.error("Erro ao buscar capítulos:", e);
       return [];
@@ -309,31 +334,48 @@ export const DevotionalService = {
 
   async saveUserDevotional(
     data: Omit<UserDevotional, "id" | "createdAt" | "updatedAt">
-  ): Promise<string> {
+  ): Promise<{ devotional: UserDevotional; progress: DevotionalProgressSnapshot | null; conflict: boolean }> {
     if (!db) throw new Error("Firestore not initialized");
-    const userDevotionalRef = doc(collection(db, "userDevotionals"));
+    const userDevotionalRef = doc(db, "userDevotionals", `${data.userId.length}_${data.userId}${data.chapterId}`);
     const progressRef = data.bookId
       ? doc(db, "userBookProgress", `${data.userId}_${data.bookId}`)
       : null;
     const now = new Date().toISOString();
     const done = normalizeDone(data.done);
 
-    await runTransaction(db, async transaction => {
-      const progressSnapshot = progressRef ? await transaction.get(progressRef) : null;
-      const progressData = progressSnapshot?.exists() ? progressSnapshot.data() : null;
-      const summaryIsFresh = hasFreshDoneChapterIds(progressData);
-      transaction.set(userDevotionalRef, { ...data, done, createdAt: now, updatedAt: now });
+    return runTransaction(db, async transaction => {
+      const existingSnapshot = await transaction.get(userDevotionalRef);
+      const existingProgress = progressRef ? await transaction.get(progressRef) : null;
+      const progress = data.bookId
+        ? progressSnapshot(data.bookId, existingProgress?.exists() ? existingProgress.data() : null)
+        : null;
+      if (existingSnapshot.exists()) {
+        const existing = existingSnapshot.data();
+        const devotional = { ...existing, id: existingSnapshot.id, done: normalizeDone(existing.done) } as UserDevotional;
+        const sameSubmission = devotional.bookId === data.bookId && devotional.done === done &&
+          devotionalAnswerFields.every(field => (devotional[field] || "") === (data[field] || ""));
+        return { devotional, progress, conflict: !sameSubmission };
+      }
 
-      if (!progressRef) return;
+      const devotional = { ...data, id: userDevotionalRef.id, done, createdAt: now, updatedAt: now };
+      transaction.set(userDevotionalRef, devotional);
+      if (!progressRef || !progress) return { devotional, progress, conflict: false };
+
+      const doneIds = progress.doneChapterIds ? new Set(progress.doneChapterIds) : undefined;
+      const wasDone = doneIds?.has(data.chapterId) ?? false;
+      const doneCount = Math.max(0, progress.doneCount + Number(done) - Number(wasDone));
+      if (done) doneIds?.add(data.chapterId);
+      else doneIds?.delete(data.chapterId);
+      const doneChapterIds = doneIds ? [...doneIds] : undefined;
       transaction.set(progressRef, {
         id: progressRef.id,
         userId: data.userId,
         bookId: data.bookId,
-        doneCount: (progressData?.doneCount || 0) + (done ? 1 : 0),
-        totalCount: progressData?.totalCount || 0,
-        ...(summaryIsFresh
+        doneCount,
+        totalCount: progress.totalCount,
+        ...(doneChapterIds
           ? {
-              ...(done ? { doneChapterIds: arrayUnion(data.chapterId) } : {}),
+              doneChapterIds,
               doneChapterIdsVersion: 1,
               doneChapterIdsSyncedAt: now,
             }
@@ -341,15 +383,14 @@ export const DevotionalService = {
         updatedAt: now,
         syncedAt: now,
       }, { merge: true });
+      return { devotional, progress: { ...progress, doneCount, doneChapterIds }, conflict: false };
     });
-
-    return userDevotionalRef.id;
   },
 
   async updateUserDevotional(
     id: string,
     updates: Partial<Omit<UserDevotional, "id" | "createdAt">>
-  ): Promise<void> {
+  ): Promise<{ devotional: UserDevotional; progress: DevotionalProgressSnapshot[] }> {
     if (!db) throw new Error("Firestore not initialized");
     const userDevotionalRef = doc(db, "userDevotionals", id);
     const normalizedUpdates = {
@@ -358,7 +399,7 @@ export const DevotionalService = {
     };
     const now = new Date().toISOString();
 
-    await runTransaction(db, async transaction => {
+    return runTransaction(db, async transaction => {
       const userDevotionalSnapshot = await transaction.get(userDevotionalRef);
       if (!userDevotionalSnapshot.exists()) throw new Error("Devocional do usuário não encontrado.");
 
@@ -381,6 +422,7 @@ export const DevotionalService = {
 
       transaction.update(userDevotionalRef, { ...normalizedUpdates, updatedAt: now });
 
+      const progress: DevotionalProgressSnapshot[] = [];
       for (const bookId of affectedBookIds) {
         const progressRef = doc(db!, "userBookProgress", `${oldData.userId}_${bookId}`);
         const progressData = progressByBookId.get(bookId);
@@ -391,11 +433,14 @@ export const DevotionalService = {
         if (wasDoneInBook && !isDoneInBook) doneCount = Math.max(0, doneCount - 1);
         if (!wasDoneInBook && isDoneInBook) doneCount += 1;
 
-        const summaryUpdates: Record<string, any> = {};
+        const doneIds = summaryIsFresh ? new Set<string>(progressData?.doneChapterIds) : undefined;
+        const summaryUpdates: Record<string, unknown> = {};
         if (summaryIsFresh && chapterId && wasDoneInBook && !isDoneInBook) {
           summaryUpdates.doneChapterIds = arrayRemove(chapterId);
+          doneIds?.delete(chapterId);
         } else if (summaryIsFresh && chapterId && !wasDoneInBook && isDoneInBook) {
           summaryUpdates.doneChapterIds = arrayUnion(chapterId);
+          doneIds?.add(chapterId);
         }
         if (summaryIsFresh) summaryUpdates.doneChapterIdsSyncedAt = now;
 
@@ -409,7 +454,15 @@ export const DevotionalService = {
           updatedAt: now,
           syncedAt: now,
         }, { merge: true });
+        progress.push({
+          bookId,
+          doneCount,
+          totalCount: progressData?.totalCount || 0,
+          doneChapterIds: doneIds ? [...doneIds] : undefined,
+        });
       }
+      const devotional = { ...oldData, ...normalizedUpdates, id, done: newDone, updatedAt: now } as UserDevotional;
+      return { devotional, progress };
     });
   },
 
@@ -446,7 +499,7 @@ export const DevotionalService = {
       } as UserDevotional;
     } catch (e) {
       console.error("Erro ao buscar devocional:", e);
-      return null;
+      throw e;
     }
   },
 
@@ -478,125 +531,72 @@ export const DevotionalService = {
     }
   },
 
-  async searchUserDevotionals(userId: string, searchTerm: string): Promise<{ results: SearchResult[]; total: number }> {
-    try {
-      if (!db) return { results: [], total: 0 };
-      const searchLower = searchTerm.toLowerCase();
+  async searchUserDevotionals(
+    cache: QueryClient,
+    userId: string,
+    searchTerm: string,
+    signal?: AbortSignal
+  ): Promise<{ results: SearchResult[]; total: number }> {
+    const term = searchTerm.trim().toLowerCase();
+    if (!db || term.length < 3) return { results: [], total: 0 };
 
-      const devotionalsSnap = await getDocsWithTimeout(
-        query(collection(db, "userDevotionals"), where("userId", "==", userId))
-      );
+    const history = await cache.fetchQuery({
+      queryKey: ["search", userId, "history"],
+      staleTime: searchStaleTime,
+      queryFn: async () => {
+        const snapshot = await getDocsWithTimeout(
+          query(collection(db!, "userDevotionals"), where("userId", "==", userId))
+        );
+        return snapshot.docs.map(record => record.data() as SearchableDevotional);
+      },
+    });
 
-      if (devotionalsSnap.empty) return { results: [], total: 0 };
+    const matches = new Map<string, Pick<SearchResult, "matchedText" | "answerField">>();
+    for (const response of history) {
+      if (!response.chapterId || matches.has(response.chapterId)) continue;
+      for (const field of devotionalAnswerFields) {
+        const answer = response[field];
+        if (typeof answer !== "string") continue;
+        const index = answer.toLowerCase().indexOf(term);
+        if (index < 0) continue;
 
-      const chapterIds = [...new Set(devotionalsSnap.docs.map(d => d.data().chapterId))];
-
-      const chunks = chunkArray(chapterIds, 30);
-      const chaptersSnapshots = await Promise.all(
-        chunks.map(chunk =>
-          getDocsWithTimeout(
-            query(collection(db!, "chapters"), where("__name__", "in", chunk))
-          )
-        )
-      );
-      const chaptersMap = new Map<string, Record<string, any>>();
-      for (const snap of chaptersSnapshots) {
-        for (const d of snap.docs) {
-          chaptersMap.set(d.id, { ...d.data(), id: d.id });
-        }
+        const start = Math.max(0, index - 30);
+        const end = Math.min(answer.length, index + term.length + 30);
+        const matchedText = (start > 0 ? "..." : "") +
+          answer.slice(start, end) + (end < answer.length ? "..." : "");
+        matches.set(response.chapterId, { matchedText, answerField: field });
+        break;
       }
-
-      const [booksSnap, plansSnap] = await Promise.all([
-        getDocsWithTimeout(collection(db, "books")),
-        getDocsWithTimeout(collection(db, "plan")),
-      ]);
-
-      const booksMap = new Map(booksSnap.docs.map(d => [d.id, { ...d.data(), id: d.id } as Record<string, any>]));
-      const plansMap = new Map(plansSnap.docs.map(d => [d.id, d.data() as Record<string, any>]));
-
-      const results: SearchResult[] = [];
-      const foundChapters = new Set<string>();
-
-      for (const devotionalDoc of devotionalsSnap.docs) {
-        if (results.length >= 10) break;
-
-        const data = devotionalDoc.data();
-        if (foundChapters.has(data.chapterId)) continue;
-
-        const chapterData = chaptersMap.get(data.chapterId);
-        if (!chapterData) continue;
-
-        const bookData = booksMap.get(chapterData.bookId);
-        if (!bookData) continue;
-
-        const planData = plansMap.get(bookData.planId);
-        if (!planData) continue;
-
-        const answerOne = data.answerOne;
-        if (answerOne && answerOne.toLowerCase().includes(searchLower)) {
-          const index = answerOne.toLowerCase().indexOf(searchLower);
-          const start = Math.max(0, index - 30);
-          const end = Math.min(answerOne.length, index + searchTerm.length + 30);
-          const matchedText = (start > 0 ? "..." : "") +
-            answerOne.slice(start, end) +
-            (end < answerOne.length ? "..." : "");
-
-          results.push({
-            chapterId: data.chapterId,
-            bookId: chapterData.bookId,
-            planId: bookData.planId,
-            bookTitle: bookData.title,
-            planName: planData.name,
-            chapterNumber: chapterData.number,
-            chapterTitle: chapterData.title,
-            matchedText,
-            answerField: "answerOne",
-          });
-          foundChapters.add(data.chapterId);
-          continue;
-        }
-
-        const otherAnswers = [
-          { field: "answerTwo", value: data.answerTwo },
-          { field: "answerThree", value: data.answerThree },
-          { field: "answerFour", value: data.answerFour },
-          { field: "answerFive", value: data.answerFive },
-          { field: "answerSix", value: data.answerSix },
-        ];
-
-        for (const answer of otherAnswers) {
-          if (results.length >= 10) break;
-          if (foundChapters.has(data.chapterId)) break;
-
-          if (answer.value && answer.value.toLowerCase().includes(searchLower)) {
-            const index = answer.value.toLowerCase().indexOf(searchLower);
-            const start = Math.max(0, index - 30);
-            const end = Math.min(answer.value.length, index + searchTerm.length + 30);
-            const matchedText = (start > 0 ? "..." : "") +
-              answer.value.slice(start, end) +
-              (end < answer.value.length ? "..." : "");
-
-            results.push({
-              chapterId: data.chapterId,
-              bookId: chapterData.bookId,
-              planId: bookData.planId,
-              bookTitle: bookData.title,
-              planName: planData.name,
-              chapterNumber: chapterData.number,
-              chapterTitle: chapterData.title,
-              matchedText,
-              answerField: answer.field,
-            });
-            foundChapters.add(data.chapterId);
-            break;
-          }
-        }
-      }
-
-      return { results, total: foundChapters.size };
-    } catch (e) {
-      console.error("Erro ao buscar devocionais:", e);
-      return { results: [], total: 0 };
     }
+
+    const results: SearchResult[] = [];
+    const matchingChapters = [...matches.entries()];
+    for (let offset = 0; offset < matchingChapters.length && results.length < searchResultLimit;) {
+      if (signal?.aborted) throw new Error("Busca cancelada.");
+      const batch = matchingChapters.slice(offset, offset + searchResultLimit - results.length);
+      offset += batch.length;
+
+      const resolved = await Promise.all(batch.map(async ([chapterId, match]) => {
+        const chapter = await getSearchMetadata<Chapter>(cache, userId, "chapters", chapterId);
+        if (!chapter?.bookId || signal?.aborted) return null;
+        const book = await getSearchMetadata<Book>(cache, userId, "books", chapter.bookId);
+        if (!book?.planId || signal?.aborted) return null;
+        const plan = await getSearchMetadata<Plan>(cache, userId, "plan", book.planId);
+        if (!plan) return null;
+
+        return {
+          ...match,
+          chapterId,
+          bookId: chapter.bookId,
+          planId: book.planId,
+          bookTitle: book.title,
+          planName: plan.name,
+          chapterNumber: chapter.number,
+          chapterTitle: chapter.title,
+        };
+      }));
+      results.push(...resolved.filter(result => result !== null));
+    }
+    return { results, total: results.length };
   },
 };

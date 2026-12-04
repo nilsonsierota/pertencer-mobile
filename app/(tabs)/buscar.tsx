@@ -1,31 +1,44 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useRouter } from "expo-router";
+import { useState, useEffect, useCallback } from "react";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useAuth } from "../../src/context/AuthContext";
 import { DevotionalService } from "../../src/services/devotional.service";
 import type { SearchResult } from "../../src/types";
-import { View, Text, TextInput, Pressable, ScrollView, ActivityIndicator, StyleSheet, KeyboardAvoidingView, Platform, TouchableWithoutFeedback, Keyboard, Image } from "react-native";
-import { useQuery } from "@tanstack/react-query";
+import { View, Text, TextInput, Pressable, ScrollView, StyleSheet, KeyboardAvoidingView, Platform, TouchableWithoutFeedback, Keyboard, Image } from "react-native";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 export default function BuscarPage() {
   const { user, loading: authLoading } = useAuth();
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [searchTerm, setSearchTerm] = useState("");
   const [submittedSearchTerm, setSubmittedSearchTerm] = useState("");
+  const userId: string | undefined = user?.uid;
 
   useEffect(() => {
     if (!authLoading && !user) router.replace("/(auth)/login");
-  }, [authLoading, user]);
+  }, [authLoading, user, router]);
 
-  const { data, isLoading: searching } = useQuery<{ results: SearchResult[]; total: number }>({
-    queryKey: ["search", user?.uid, submittedSearchTerm],
-    enabled: !!user && submittedSearchTerm.length >= 3,
-    queryFn: () => DevotionalService.searchUserDevotionals(user!.uid, submittedSearchTerm),
+  const { data, isError, isLoading: searching, refetch } = useQuery<{ results: SearchResult[]; total: number }>({
+    queryKey: ["search", userId, "results", submittedSearchTerm],
+    enabled: !!userId && submittedSearchTerm.length >= 3,
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+    queryFn: ({ signal }) => DevotionalService.searchUserDevotionals(queryClient, userId!, submittedSearchTerm, signal),
   });
 
+  useFocusEffect(useCallback(() => {
+    if (!userId || submittedSearchTerm.length < 3) return;
+    const state = queryClient.getQueryState(["search", userId, "results", submittedSearchTerm]);
+    if (state?.isInvalidated) void refetch();
+  }, [queryClient, refetch, submittedSearchTerm, userId]));
+
   const handleSearch = () => {
-    if (searchTerm.trim().length >= 3) setSubmittedSearchTerm(searchTerm.trim());
+    const term = searchTerm.trim();
+    if (term.length < 3) return;
+    if (term === submittedSearchTerm) void refetch();
+    else setSubmittedSearchTerm(term);
   };
 
   const handleSearchTermChange = (text: string) => {
@@ -67,7 +80,8 @@ export default function BuscarPage() {
         </View>
 
         {searching && <View style={styles.loadingContainer}><Image source={require("../../assets/Logo. 25 [GIF].gif")} style={{ width: 60, height: 60 }} /></View>}
-        {!searching && submittedSearchTerm.length >= 3 && total === 0 && <Text style={styles.noResults}>Nenhum resultado para &quot;{submittedSearchTerm}&quot;</Text>}
+        {isError && <Text style={styles.noResults}>Não foi possível buscar. Tente novamente.</Text>}
+        {!searching && !isError && submittedSearchTerm.length >= 3 && total === 0 && <Text style={styles.noResults}>Nenhum resultado para &quot;{submittedSearchTerm}&quot;</Text>}
         {total > 0 && (
           <ScrollView style={styles.results} keyboardShouldPersistTaps="handled">
             <Text style={styles.resultsCount}>{total} resultado(s)</Text>

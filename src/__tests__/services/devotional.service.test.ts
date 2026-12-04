@@ -1,8 +1,17 @@
 import { DevotionalService } from "../../services/devotional.service";
+import { QueryClient } from "@tanstack/react-query";
 
 const firestoreMocks = jest.requireMock("firebase/firestore") as Record<string, jest.Mock>;
+const { app, firebase } = jest.requireMock("../../services/firebase") as {
+  app: { options: { projectId: string } };
+  firebase: { auth: jest.Mock };
+};
 
-jest.mock("../../services/firebase", () => ({ db: {} }));
+jest.mock("../../services/firebase", () => ({
+  db: {},
+  app: { options: { projectId: "pertencer-abf24" } },
+  firebase: { auth: jest.fn() },
+}));
 jest.mock("firebase/firestore", () => ({
   collection: jest.fn((...args: unknown[]) => ({ collectionArgs: args })),
   doc: jest.fn((...args: unknown[]) => ({
@@ -29,8 +38,86 @@ function snapshot(docs: { id: string; data: () => Record<string, unknown> }[]) {
 }
 
 describe("DevotionalService Firestore progress", () => {
+  const originalFetch = global.fetch;
+
   beforeEach(() => {
     jest.clearAllMocks();
+    app.options.projectId = "pertencer-abf24";
+    firebase.auth.mockReturnValue({ currentUser: null });
+    global.fetch = jest.fn();
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  function useCatalog(responses: Record<string, unknown>) {
+    const getIdToken = jest.fn().mockResolvedValue("test-token");
+    firebase.auth.mockReturnValue({ currentUser: { getIdToken } });
+    jest.mocked(global.fetch).mockImplementation(async (url) => {
+      const kind = String(url).match(/[?&]kind=([^&]+)/)?.[1] ?? "";
+      return { ok: true, json: async () => responses[kind] } as Response;
+    });
+  }
+
+  it("uses the authenticated shared catalog and applies the plan order", async () => {
+    useCatalog({ plans: [{ id: "2027", order: 3 }, { id: "2025", order: 1 }, { id: "2026", order: 2 }] });
+    expect((await DevotionalService.getPlans()).map(plan => plan.id)).toEqual(["2025", "2026", "2027"]);
+    expect(global.fetch).toHaveBeenCalledWith(
+      "https://www.xn--meditaopertencer-jnb5e.com.br/api/catalog?kind=plans",
+      expect.objectContaining({ headers: { Authorization: "Bearer test-token" }, redirect: "error" })
+    );
+    expect(firestoreMocks.getDocs).not.toHaveBeenCalled();
+  });
+
+  it("falls back to Firestore for malformed catalog data", async () => {
+    useCatalog({ plans: { error: "unavailable" } });
+    firestoreMocks.getDocs.mockResolvedValueOnce(snapshot([{ id: "plan-a", data: () => ({ name: "2026" }) }]));
+    expect(await DevotionalService.getPlans()).toEqual([{ id: "plan-a", name: "2026" }]);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["other project", "auth emulator"])("keeps %s credentials away from the shared catalog", async (environment) => {
+    const getIdToken = jest.fn().mockResolvedValue("test-token");
+    if (environment === "other project") app.options.projectId = "demo-pertencer";
+    firebase.auth.mockReturnValue({
+      currentUser: { getIdToken },
+      emulatorConfig: environment === "auth emulator" ? {} : null,
+    });
+    firestoreMocks.getDocs.mockResolvedValueOnce(snapshot([{ id: "plan-a", data: () => ({ name: "2026" }) }]));
+
+    expect(await DevotionalService.getPlans()).toEqual([{ id: "plan-a", name: "2026" }]);
+    expect(getIdToken).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("reads only the private summary when the shared book and chapter lists are available", async () => {
+    useCatalog({
+      books: [{ id: "book-a", title: "Salmos", catalogChapterCount: 2 }],
+      today: [],
+      chapters: [{ id: "chapter-a", number: 1 }, { id: "chapter-b", number: 2 }],
+    });
+    firestoreMocks.getDoc.mockResolvedValue({
+      id: "user-a_book-a",
+      exists: () => true,
+      data: () => ({
+        doneCount: 1,
+        totalCount: 1,
+        doneChapterIds: ["chapter-b"],
+        doneChapterIdsVersion: 1,
+        doneChapterIdsSyncedAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      }),
+    });
+    const books = await DevotionalService.getBooks("user-a", "plan-a");
+    const chapters = await DevotionalService.getChapters("book-a", "user-a");
+
+    expect(books[0]).toMatchObject({ doneChapters: 1, totalChapters: 2, donePercentage: 50 });
+    expect(chapters.map(chapter => chapter.done)).toEqual([false, true]);
+    expect(firestoreMocks.getDoc).toHaveBeenCalledTimes(2);
+    expect(firestoreMocks.getDocs).not.toHaveBeenCalled();
+    expect(firestoreMocks.getCountFromServer).not.toHaveBeenCalled();
+    expect(firestoreMocks.runTransaction).not.toHaveBeenCalled();
   });
 
   it("loads book progress without reading the user's full devotional history", async () => {
@@ -121,7 +208,7 @@ describe("DevotionalService Firestore progress", () => {
   it("saves a devotional and its per-book progress in one transaction", async () => {
     const transaction = { get: jest.fn().mockResolvedValue({ exists: () => false }), set: jest.fn() };
     firestoreMocks.runTransaction.mockImplementation(async (_db, callback) => callback(transaction));
-    const id = await DevotionalService.saveUserDevotional({
+    const saved = await DevotionalService.saveUserDevotional({
       userId: "user-a",
       bookId: "book-a",
       chapterId: "chapter-a",
@@ -133,7 +220,11 @@ describe("DevotionalService Firestore progress", () => {
       done: true,
     });
 
-    expect(id).toBe("new-devotional");
+    expect(saved).toMatchObject({
+      devotional: { id: "6_user-achapter-a", done: true },
+      progress: { bookId: "book-a", doneCount: 1 },
+      conflict: false,
+    });
     expect(firestoreMocks.runTransaction).toHaveBeenCalledTimes(1);
     expect(transaction.set).toHaveBeenCalledTimes(2);
     expect(transaction.set).toHaveBeenLastCalledWith(
@@ -142,6 +233,51 @@ describe("DevotionalService Firestore progress", () => {
       { merge: true }
     );
     expect(firestoreMocks.getDocs).not.toHaveBeenCalled();
+  });
+
+  it("does not overwrite a concurrent first save from the site", async () => {
+    const transaction = {
+      get: jest.fn()
+        .mockResolvedValueOnce({
+          id: "6_user-achapter-a",
+          exists: () => true,
+          data: () => ({ answerOne: "Resposta que já existe", done: true }),
+        })
+        .mockResolvedValueOnce({ exists: () => true, data: () => ({ doneCount: 1 }) }),
+      set: jest.fn(),
+    };
+    firestoreMocks.runTransaction.mockImplementation(async (_db, callback) => callback(transaction));
+
+    const saved = await DevotionalService.saveUserDevotional({
+      userId: "user-a", bookId: "book-a", chapterId: "chapter-a",
+      answerOne: "Outra resposta", answerTwo: "", answerThree: "", answerFour: "", answerFive: "", done: true,
+    });
+
+    expect(saved).toMatchObject({ devotional: { answerOne: "Resposta que já existe" }, conflict: true });
+    expect(transaction.set).not.toHaveBeenCalled();
+  });
+
+  it("reuses search history across terms and reads metadata only for matches", async () => {
+    const cache = new QueryClient();
+    firestoreMocks.getDocs.mockResolvedValueOnce(snapshot([
+      { id: "answer-old", data: () => ({ chapterId: "old/id", answerOne: "amor" }) },
+      { id: "answer-a", data: () => ({ chapterId: "chapter-a", answerTwo: "amor e bondade" }) },
+      { id: "answer-b", data: () => ({ chapterId: "chapter-b", answerOne: "perdão" }) },
+    ]));
+    firestoreMocks.getDoc
+      .mockResolvedValueOnce({ exists: () => true, data: () => ({ bookId: "book-a", number: 1, title: "Salmo 1" }) })
+      .mockResolvedValueOnce({ exists: () => true, data: () => ({ planId: "plan-a", title: "Salmos" }) })
+      .mockResolvedValueOnce({ exists: () => true, data: () => ({ name: "2026" }) });
+
+    try {
+      expect((await DevotionalService.searchUserDevotionals(cache, "user-a", "amor")).results[0])
+        .toMatchObject({ chapterId: "chapter-a", answerField: "answerTwo", planName: "2026" });
+      expect((await DevotionalService.searchUserDevotionals(cache, "user-a", "bondade")).total).toBe(1);
+      expect(firestoreMocks.getDocs).toHaveBeenCalledTimes(1);
+      expect(firestoreMocks.getDoc).toHaveBeenCalledTimes(3);
+    } finally {
+      cache.clear();
+    }
   });
 
   it("updates the answer and removes completed progress in the same transaction", async () => {

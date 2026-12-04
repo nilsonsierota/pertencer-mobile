@@ -1,17 +1,18 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "../../../src/context/AuthContext";
-import { DevotionalService } from "../../../src/services/devotional.service";
+import { devotionalAnswerFields, DevotionalService } from "../../../src/services/devotional.service";
+import { devotionalResponseStaleTime, updateDevotionalProgressCache } from "../../../src/services/devotional-cache";
 import { BibleService, BIBLE_VERSIONS } from "../../../src/services/bible.service";
 import * as Print from "expo-print";
 import * as Sharing from "expo-sharing";
 import { View, Text, TextInput, Pressable, ScrollView, ActivityIndicator, Alert, StyleSheet, KeyboardAvoidingView, Platform, Image, Modal, TouchableOpacity } from "react-native";
 import { WebView } from "react-native-webview";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type { BibleVersion, Book, ChapterData } from "../../../src/types";
+import type { BibleVersion, ChapterData, DevotionalProgressSnapshot, UserDevotional } from "../../../src/types";
 
 const questions = [
   "VOCÊ VIU O AGIR DE DEUS NESSE CAPÍTULO?",
@@ -33,27 +34,60 @@ export default function QuestionsPage() {
   const bookId = params.bookId;
   const chapterId = params.chapterId;
 
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
+  const userId: string | undefined = user?.uid;
+  const identity = userId && planId && bookId && chapterId
+    ? JSON.stringify([userId, planId, bookId, chapterId])
+    : null;
+  const activeIdentity = useRef<string | null>(null);
+  const savingIdentity = useRef<string | null>(null);
+  const doneEdited = useRef(false);
   const queryClient = useQueryClient();
   const [answers, setAnswers] = useState<string[]>(Array(6).fill(""));
   const [isDone, setIsDone] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loadedResponse, setLoadedResponse] = useState<{
+    userId: string;
+    chapterId: string;
+    devotional: UserDevotional | null;
+  } | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
   const [bibleVersion, setBibleVersion] = useState<BibleVersion>(BIBLE_VERSIONS[0]);
   const [bibleChapter, setBibleChapter] = useState<ChapterData | null>(null);
   const [bibleLoading, setBibleLoading] = useState(false);
   const [showVersionModal, setShowVersionModal] = useState(false);
 
+  useLayoutEffect(() => {
+    activeIdentity.current = identity;
+    setSaving(false);
+    return () => { activeIdentity.current = null; };
+  }, [identity]);
+
   useEffect(() => {
-    if (!user || !chapterId) { setLoading(false); return; }
-    DevotionalService.getUserDevotional(user.uid, chapterId).then(dev => {
-      if (dev) {
-        setAnswers([dev.answerOne, dev.answerTwo, dev.answerThree, dev.answerFour, dev.answerFive, dev.answerSix || ""]);
-        setIsDone(dev.done);
-      }
-      setLoading(false);
+    if (!authLoading && !userId) router.replace("/(auth)/login");
+  }, [authLoading, router, userId]);
+
+  useEffect(() => {
+    if (!userId || !chapterId) return;
+    let active = true;
+    setLoadFailed(false);
+    queryClient.fetchQuery({
+      queryKey: ["userDevotional", userId, chapterId],
+      queryFn: () => DevotionalService.getUserDevotional(userId, chapterId),
+      staleTime: devotionalResponseStaleTime,
+      retry: false,
+    }).then(devotional => {
+      if (!active) return;
+      doneEdited.current = false;
+      setAnswers(devotionalAnswerFields.map(field => devotional?.[field] ?? ""));
+      setIsDone(devotional?.done ?? false);
+      setLoadedResponse({ userId, chapterId, devotional });
+    }).catch(() => {
+      if (active) setLoadFailed(true);
     });
-  }, [user, chapterId]);
+    return () => { active = false; };
+  }, [userId, chapterId, queryClient, loadAttempt]);
 
   useEffect(() => {
     BibleService.getSavedVersion().then(v => setBibleVersion(v));
@@ -81,36 +115,63 @@ export default function QuestionsPage() {
   };
 
   const handleSave = async () => {
-    if (!user || !chapterId) { Alert.alert("Erro", "Necessario login"); return; }
+    if (!identity || !userId || savingIdentity.current === identity ||
+      loadedResponse?.userId !== userId || loadedResponse.chapterId !== chapterId) return;
     const allFilled = answers.every(a => a.trim() !== "");
     if (!allFilled) { Alert.alert("Atenção", "Preencha todos os campos"); return; }
+    savingIdentity.current = identity;
     setSaving(true);
     try {
-      const existing = await DevotionalService.getUserDevotional(user.uid, chapterId);
+      const existing = loadedResponse.devotional;
+      const answered = {
+        answerOne: answers[0], answerTwo: answers[1], answerThree: answers[2],
+        answerFour: answers[3], answerFive: answers[4], answerSix: answers[5],
+      };
+      let devotional: UserDevotional;
+      let progress: DevotionalProgressSnapshot | null;
+      let conflict = false;
       if (existing) {
-        await DevotionalService.updateUserDevotional(existing.id, { userId: user.uid, bookId, answerOne: answers[0], answerTwo: answers[1], answerThree: answers[2], answerFour: answers[3], answerFive: answers[4], answerSix: answers[5], done: isDone });
+        const updates: Partial<UserDevotional> = {};
+        for (const field of devotionalAnswerFields) {
+          if (answered[field] !== (existing[field] ?? "")) updates[field] = answered[field];
+        }
+        if (existing.done !== isDone) updates.done = isDone;
+        if (!existing.bookId) updates.bookId = bookId;
+        if (Object.keys(updates).length === 0) {
+          router.replace("/(tabs)");
+          return;
+        }
+        const saved = await DevotionalService.updateUserDevotional(existing.id, updates);
+        devotional = saved.devotional;
+        progress = saved.progress.find(entry => entry.bookId === bookId) ?? null;
       } else {
-        await DevotionalService.saveUserDevotional({ userId: user.uid, chapterId, bookId, answerOne: answers[0], answerTwo: answers[1], answerThree: answers[2], answerFour: answers[3], answerFive: answers[4], answerSix: answers[5], done: isDone });
+        const found = await DevotionalService.getUserDevotional(userId, chapterId);
+        if (activeIdentity.current !== identity) return;
+        if (found) {
+          devotional = found;
+          progress = null;
+          conflict = true;
+        } else {
+          const saved = await DevotionalService.saveUserDevotional({ ...answered, userId, chapterId, bookId, done: isDone });
+          ({ devotional, progress, conflict } = saved);
+        }
       }
-      const wasDone = existing?.done || false;
-      const doneDelta = Number(isDone) - Number(wasDone);
-      queryClient.setQueryData<Book[]>(["books", planId, user.uid], currentBooks =>
-        currentBooks?.map(book => {
-          if (book.id !== bookId || doneDelta === 0) return book;
-          const doneChapters = Math.max(0, (book.doneChapters || 0) + doneDelta);
-          return {
-            ...book,
-            doneChapters,
-            donePercentage: book.totalChapters > 0
-              ? Math.round((doneChapters / book.totalChapters) * 100)
-              : 0,
-          };
-        })
-      );
+      await updateDevotionalProgressCache(queryClient, { userId, planId, bookId, chapterId, devotional, progress });
+      if (activeIdentity.current !== identity) return;
+      if (conflict) {
+        setLoadedResponse({ userId, chapterId, devotional });
+        if (!doneEdited.current) setIsDone(devotional.done);
+        Alert.alert("Meditação atualizada", "Este capítulo foi salvo em outra sessão. Seu rascunho continua aqui. Revise antes de salvar novamente.");
+        return;
+      }
       Alert.alert("Sucesso", "Meditação salva!");
       router.replace("/(tabs)");
-    } catch (e) { Alert.alert("Erro", "Falha ao salvar"); }
-    setSaving(false);
+    } catch {
+      if (activeIdentity.current === identity) Alert.alert("Erro", "Falha ao salvar");
+    } finally {
+      if (savingIdentity.current === identity) savingIdentity.current = null;
+      if (activeIdentity.current === identity) setSaving(false);
+    }
   };
 
   const handleSharePdf = async () => {
@@ -257,7 +318,17 @@ export default function QuestionsPage() {
     }
   };
 
-  if (loading) return <View style={styles.loading}><Image source={require("../../../assets/Logo. 25 [GIF].gif")} style={{ width: 80, height: 80 }} /></View>;
+  if ((!authLoading && !userId) || !chapterId) return null;
+  if (loadFailed) return (
+    <View style={styles.loading}>
+      <Pressable onPress={() => setLoadAttempt(attempt => attempt + 1)} style={styles.actionButton}>
+        <Text>Não foi possível carregar. Tentar novamente</Text>
+      </Pressable>
+    </View>
+  );
+  if (!loadedResponse || loadedResponse.userId !== userId || loadedResponse.chapterId !== chapterId) {
+    return <View style={styles.loading}><Image source={require("../../../assets/Logo. 25 [GIF].gif")} style={{ width: 80, height: 80 }} /></View>;
+  }
 
   return (
     <SafeAreaView style={styles.container}>
@@ -329,7 +400,10 @@ export default function QuestionsPage() {
           </View>
         ))}
         <View style={styles.checkContainer}>
-          <Pressable onPress={() => setIsDone(!isDone)} style={styles.checkRow}>
+          <Pressable onPress={() => {
+            doneEdited.current = true;
+            setIsDone(!isDone);
+          }} style={styles.checkRow}>
             <View style={[styles.checkBox, isDone && styles.checkBoxChecked]}>
               {isDone && <Text style={styles.checkMark}>✓</Text>}
             </View>
