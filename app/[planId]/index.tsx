@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback } from "react";
 import { useRouter, useLocalSearchParams, useFocusEffect } from "expo-router";
 import { useAuth } from "../../src/context/AuthContext";
 import { DevotionalService } from "../../src/services/devotional.service";
+import { getDevotionalStaleTime } from "../../src/services/devotional-cache";
 import type { Book } from "../../src/types";
 import { View, Text, Pressable, ScrollView, StyleSheet } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -30,7 +31,7 @@ export default function BookListPage() {
   const { data: books = [], isLoading, isError, refetch } = useQuery<Book[]>({
     queryKey: ["books", planId, user?.uid],
     enabled: !!user && !!planId,
-    staleTime: 1000 * 60 * 60 * 24,
+    staleTime: query => getDevotionalStaleTime(query.state.dataUpdatedAt),
     gcTime: 1000 * 60 * 60 * 24,
     retry: 1,
     queryFn: () => DevotionalService.getBooks(user!.uid, planId!),
