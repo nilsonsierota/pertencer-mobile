@@ -2,15 +2,15 @@ import { DevotionalService } from "../../services/devotional.service";
 import { QueryClient } from "@tanstack/react-query";
 
 const firestoreMocks = jest.requireMock("firebase/firestore") as Record<string, jest.Mock>;
-const { app, firebase } = jest.requireMock("../../services/firebase") as {
+const { app, auth } = jest.requireMock("../../services/firebase") as {
   app: { options: { projectId: string } };
-  firebase: { auth: jest.Mock };
+  auth: { currentUser: { getIdToken: jest.Mock } | null; emulatorConfig: object | null };
 };
 
 jest.mock("../../services/firebase", () => ({
   db: {},
   app: { options: { projectId: "pertencer-abf24" } },
-  firebase: { auth: jest.fn() },
+  auth: { currentUser: null, emulatorConfig: null },
 }));
 jest.mock("firebase/firestore", () => ({
   collection: jest.fn((...args: unknown[]) => ({ collectionArgs: args })),
@@ -43,7 +43,8 @@ describe("DevotionalService Firestore progress", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     app.options.projectId = "pertencer-abf24";
-    firebase.auth.mockReturnValue({ currentUser: null });
+    auth.currentUser = null;
+    auth.emulatorConfig = null;
     global.fetch = jest.fn();
   });
 
@@ -53,7 +54,7 @@ describe("DevotionalService Firestore progress", () => {
 
   function useCatalog(responses: Record<string, unknown>) {
     const getIdToken = jest.fn().mockResolvedValue("test-token");
-    firebase.auth.mockReturnValue({ currentUser: { getIdToken } });
+    auth.currentUser = { getIdToken };
     jest.mocked(global.fetch).mockImplementation(async (url) => {
       const kind = String(url).match(/[?&]kind=([^&]+)/)?.[1] ?? "";
       return { ok: true, json: async () => responses[kind] } as Response;
@@ -80,10 +81,8 @@ describe("DevotionalService Firestore progress", () => {
   it.each(["other project", "auth emulator"])("keeps %s credentials away from the shared catalog", async (environment) => {
     const getIdToken = jest.fn().mockResolvedValue("test-token");
     if (environment === "other project") app.options.projectId = "demo-pertencer";
-    firebase.auth.mockReturnValue({
-      currentUser: { getIdToken },
-      emulatorConfig: environment === "auth emulator" ? {} : null,
-    });
+    auth.currentUser = { getIdToken };
+    auth.emulatorConfig = environment === "auth emulator" ? {} : null;
     firestoreMocks.getDocs.mockResolvedValueOnce(snapshot([{ id: "plan-a", data: () => ({ name: "2026" }) }]));
 
     expect(await DevotionalService.getPlans()).toEqual([{ id: "plan-a", name: "2026" }]);

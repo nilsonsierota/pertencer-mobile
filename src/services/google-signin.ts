@@ -1,35 +1,32 @@
-let GoogleSigninModule: any = null;
-let StatusCodesModule: any = null;
+type GoogleSignInModule = typeof import("@react-native-google-signin/google-signin");
+
 let configured = false;
+export let statusCodes: GoogleSignInModule["statusCodes"] | undefined;
 
-export async function ensureGoogleSignin() {
-  if (GoogleSigninModule) return true;
-  try {
-    const mod = await import("@react-native-google-signin/google-signin");
-    GoogleSigninModule = mod.GoogleSignin;
-    StatusCodesModule = mod.statusCodes;
-    return true;
-  } catch {
-    return false;
+export function isGoogleSignInConfigured(platform: string): boolean {
+  const webClientId = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+  if (!webClientId?.endsWith(".apps.googleusercontent.com")) return false;
+  if (platform === "android") return true;
+
+  return platform === "ios" &&
+    process.env.EXPO_PUBLIC_ENABLE_GOOGLE_IOS === "true" &&
+    process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID?.endsWith(".apps.googleusercontent.com") === true;
+}
+
+export async function signInWithGoogle(platform: string) {
+  if (!isGoogleSignInConfigured(platform)) throw new Error("GOOGLE_SIGNIN_NOT_AVAILABLE");
+  const { GoogleSignin, statusCodes: nativeStatusCodes } = await import("@react-native-google-signin/google-signin");
+  statusCodes = nativeStatusCodes;
+
+  if (!configured) {
+    GoogleSignin.configure({
+      webClientId: process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID,
+      iosClientId: process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID,
+    });
+    configured = true;
   }
+  if (platform === "android") {
+    await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true });
+  }
+  return GoogleSignin.signIn();
 }
-
-export async function configureGoogleSignin() {
-  const ok = await ensureGoogleSignin();
-  if (!ok) return;
-  if (configured) return;
-  configured = true;
-  GoogleSigninModule.configure({
-    webClientId: process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID,
-    iosClientId: process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID,
-  });
-}
-
-export async function signInWithGoogle() {
-  const ok = await ensureGoogleSignin();
-  if (!ok) throw new Error("GOOGLE_SIGNIN_NOT_AVAILABLE");
-  await GoogleSigninModule.hasPlayServices({ showPlayServicesUpdateDialog: true });
-  return GoogleSigninModule.signIn();
-}
-
-export { StatusCodesModule as statusCodes };

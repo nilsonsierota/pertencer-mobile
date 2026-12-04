@@ -1,7 +1,6 @@
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
 import { getFirestore, Firestore } from 'firebase/firestore';
-import firebase from 'firebase/compat/app';
-import 'firebase/compat/auth';
+import { createAppAuth } from './firebase-auth-instance';
 
 const firebaseConfig = {
   apiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY,
@@ -20,5 +19,6 @@ const app: FirebaseApp | null = isConfigured
   : null;
 
 export const db: Firestore | null = app ? getFirestore(app) : null;
-export { app, firebase };
+export const auth = app ? createAppAuth(app) : null;
+export { app };
 export default app;
