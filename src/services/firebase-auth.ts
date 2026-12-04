@@ -1,22 +1,22 @@
 export async function loginWithEmail(email: string, password: string) {
-  const { signInWithEmailAndPassword, getAuth } = await import("firebase/auth");
-  const { app } = await import("./firebase");
-  if (!app) throw new Error("Firebase App not initialized");
-  return signInWithEmailAndPassword(getAuth(app), email, password);
+  const { signInWithEmailAndPassword } = await import("firebase/auth");
+  const { auth } = await import("./firebase");
+  if (!auth) throw new Error("Firebase App not initialized");
+  return signInWithEmailAndPassword(auth, email, password);
 }
 
 export async function registerWithEmail(email: string, password: string) {
-  const { createUserWithEmailAndPassword, getAuth } = await import("firebase/auth");
-  const { app } = await import("./firebase");
-  if (!app) throw new Error("Firebase App not initialized");
-  return createUserWithEmailAndPassword(getAuth(app), email, password);
+  const { createUserWithEmailAndPassword } = await import("firebase/auth");
+  const { auth } = await import("./firebase");
+  if (!auth) throw new Error("Firebase App not initialized");
+  return createUserWithEmailAndPassword(auth, email, password);
 }
 
 export async function signInWithCredential(credential: any) {
-  const { signInWithCredential, getAuth } = await import("firebase/auth");
-  const { app } = await import("./firebase");
-  if (!app) throw new Error("Firebase App not initialized");
-  return signInWithCredential(getAuth(app), credential);
+  const { signInWithCredential } = await import("firebase/auth");
+  const { auth } = await import("./firebase");
+  if (!auth) throw new Error("Firebase App not initialized");
+  return signInWithCredential(auth, credential);
 }
 
 export async function GoogleAuthProviderCredential(accessToken: string) {
@@ -25,9 +25,9 @@ export async function GoogleAuthProviderCredential(accessToken: string) {
 }
 
 export async function signInWithGoogleIdToken(idToken: string) {
-  const { GoogleAuthProvider, signInWithCredential, getAuth } = await import("firebase/auth");
-  const { app } = await import("./firebase");
-  if (!app) throw new Error("Firebase App not initialized");
+  const { GoogleAuthProvider, signInWithCredential } = await import("firebase/auth");
+  const { auth } = await import("./firebase");
+  if (!auth) throw new Error("Firebase App not initialized");
   const credential = GoogleAuthProvider.credential(idToken);
-  return signInWithCredential(getAuth(app), credential);
+  return signInWithCredential(auth, credential);
 }
