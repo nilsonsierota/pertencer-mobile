@@ -2,6 +2,10 @@ import type { Chapter } from "../types";
 
 export const devotional2027 = "KDM6VrRSJd3u1NLsLUdJ";
 
+export function isPsalms2027(planId: string, bookId: string): boolean {
+  return planId === devotional2027 && bookId === "devocional-2027-salmos";
+}
+
 function calendarDay(chapter: Chapter): string | null {
   const date = typeof chapter.devotionalDate === "string" ? chapter.devotionalDate.split("T")[0] : "";
   const time = Date.parse(date);
@@ -19,7 +23,7 @@ export function readingDays(planId: string, chapters: Chapter[]): Chapter[][] {
   if (planId !== devotional2027) return chapters.map(chapter => [chapter]);
   const groups = new Map<string, Chapter[]>();
   for (const chapter of chapters) {
-    const date = calendarDay(chapter);
+    const date = isPsalms2027(planId, chapter.bookId) ? calendarDay(chapter) : null;
     const key = date ? JSON.stringify([chapter.bookId, date]) : chapter.id;
     const group = groups.get(key);
     if (group) group.push(chapter);
