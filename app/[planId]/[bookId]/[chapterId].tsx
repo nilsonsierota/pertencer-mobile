@@ -15,7 +15,7 @@ import { WebView } from "react-native-webview";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { BibleVersion, ChapterData, DevotionalProgressSnapshot, UserDevotional } from "../../../src/types";
 
-import { devotional2027, loadPassages, readingLabel } from "../../../src/services/reading-day";
+import { isPsalms2027, loadPassages, readingLabel } from "../../../src/services/reading-day";
 import { useReadingDay, type Reading } from "../../../src/services/use-reading-day";
 
 const singleQuestions = [
@@ -32,8 +32,9 @@ const dayQuestions = ["VOCÊ VIU O AGIR DE DEUS NESSES CAPÍTULOS?", ...singleQu
 export default function QuestionsPage() {
   const { user, loading } = useAuth();
   const { planId, bookId, chapterId } = useLocalSearchParams<{ planId: string; bookId: string; chapterId: string }>();
-  if (planId === devotional2027 && loading) return <Loading />;
-  if (planId !== devotional2027 || !user) return <QuestionsContent />;
+  const psalms = isPsalms2027(planId, bookId);
+  if (psalms && loading) return <Loading />;
+  if (!psalms || !user) return <QuestionsContent />;
   return <ReadingPage key={JSON.stringify([user.uid, bookId, chapterId])} userId={user.uid} bookId={bookId} chapterId={chapterId} />;
 }
 

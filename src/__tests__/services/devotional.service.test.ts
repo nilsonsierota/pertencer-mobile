@@ -43,19 +43,20 @@ describe("DevotionalService Firestore progress", () => {
 
   it("saves one reflection, preserves previous answers and counts each chapter once", async () => {
     const plan = "KDM6VrRSJd3u1NLsLUdJ";
+    const bookId = "devocional-2027-salmos";
     const day = [1, 2, 3].map(number => ({
-      id: String(number), number, bookId: "ps", title: "", devotionalDate: "2027-01-01",
+      id: String(number), number, bookId, title: "", devotionalDate: "2027-01-01",
       done: false, isToday: true, createdAt: "", updatedAt: "",
     }));
     const previous = {
-      id: "legacy", userId: "u", bookId: "ps", chapterId: "2", done: true,
+      id: "legacy", userId: "u", bookId, chapterId: "2", done: true,
       answerOne: "anterior", answerTwo: "", answerThree: "", answerFour: "", answerFive: "",
       createdAt: "old", updatedAt: "old",
     };
     const documents = new Map<string, Record<string, unknown>>([
-      ["ps", { planId: plan }],
+      [bookId, { planId: plan }],
       ["legacy", previous],
-      ["u_ps", { doneCount: 1, totalCount: 150, doneChapterIds: ["2"], doneChapterIdsVersion: 1,
+      ["u_" + bookId, { doneCount: 1, totalCount: 150, doneChapterIds: ["2"], doneChapterIdsVersion: 1,
         updatedAt: "old", doneChapterIdsSyncedAt: "old" }],
     ]);
     const transaction = {
@@ -83,7 +84,7 @@ describe("DevotionalService Firestore progress", () => {
     expect(documents.get("1_u3")?.answerOne).toBeFalsy();
     expect((await save(false)).progress.doneCount).toBe(0);
     expect(documents.get("legacy")?.answerOne).toBe("anterior");
-    documents.get("u_ps")!.doneChapterIdsVersion = 0;
+    documents.get("u_" + bookId)!.doneChapterIdsVersion = 0;
     await expect(save(true)).rejects.toThrow();
     expect(documents.get("1_u1")?.done).toBe(false);
   });

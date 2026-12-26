@@ -5,8 +5,9 @@ import QuestionsPage from "../../app/[planId]/[bookId]/[chapterId]";
 import { DevotionalService } from "../services/devotional.service";
 
 const mockRouter = { push: jest.fn(), replace: jest.fn(), back: jest.fn() };
+const mockBookId = "devocional-2027-salmos";
 const mockChapters = [1, 2, 3, 4].map(number => ({
-  id: String(number), number, bookId: "ps", done: false, isToday: number <= 3,
+  id: String(number), number, bookId: mockBookId, done: false, isToday: number <= 3,
   devotionalDate: number <= 3 ? "2027-01-01" : "2027-01-02",
 }));
 
@@ -25,7 +26,7 @@ jest.mock("expo-sharing", () => ({}));
 jest.mock("expo-router", () => ({
   useRouter: () => mockRouter,
   useLocalSearchParams: () => ({
-    planId: "KDM6VrRSJd3u1NLsLUdJ", bookId: "ps", chapterId: "3", title: "SALMOS", chapter: "3",
+    planId: "KDM6VrRSJd3u1NLsLUdJ", bookId: mockBookId, chapterId: "3", title: "SALMOS", chapter: "3",
   }),
 }));
 jest.mock("../context/AuthContext", () => ({ useAuth: () => ({ user: { uid: "reader" } }) }));
@@ -36,7 +37,7 @@ jest.mock("../services/devotional.service", () => ({
     getReadingResponses: jest.fn(async () => [{ chapterId: "3", answerOne: "Anterior" }]),
     saveReadingDay: jest.fn(async () => ({
       devotional: { chapterId: "1", done: true }, responses: [],
-      progress: { bookId: "ps", doneCount: 3, doneChapterIds: ["1", "2", "3"] },
+      progress: { bookId: mockBookId, doneCount: 3, doneChapterIds: ["1", "2", "3"] },
     })),
   },
 }));
@@ -52,10 +53,12 @@ jest.mock("../services/bible.service", () => ({
 
 it("groups only the first three chapters, displays all passages and saves one reflection", async () => {
   const client = new QueryClient();
-  client.setQueryData(["chapters", "ps", "reader"], mockChapters);
+  client.setQueryData(["chapters", mockBookId, "reader"], mockChapters);
   const screen = render(<QueryClientProvider client={client}><ChapterListPage /></QueryClientProvider>);
-  fireEvent.press(screen.getByText("1, 2 e 3"));
-  expect(mockRouter.push).toHaveBeenCalledWith(expect.stringContaining("/ps/1?"));
+  expect(screen.getByText("1, 2 e 3")).toBeTruthy();
+  expect(screen.getByText("02/01")).toBeTruthy();
+  fireEvent.press(screen.getByText("01/01"));
+  expect(mockRouter.push).toHaveBeenCalledWith(expect.stringContaining("/devocional-2027-salmos/1?"));
   expect(screen.getByText("4")).toBeTruthy();
   screen.rerender(<QueryClientProvider client={client}><QuestionsPage /></QueryClientProvider>);
   await screen.findByText("Anterior");
@@ -67,7 +70,7 @@ it("groups only the first three chapters, displays all passages and saves one re
   fireEvent.press(screen.getByText("Terminei de responder"));
   fireEvent.press(screen.getByText("Salvar"));
   await waitFor(() => expect(DevotionalService.saveReadingDay).toHaveBeenCalledTimes(1));
-  expect(client.getQueryData<typeof mockChapters>(["chapters", "ps", "reader"])?.map(c => c.done))
+  expect(client.getQueryData<typeof mockChapters>(["chapters", mockBookId, "reader"])?.map(c => c.done))
     .toEqual([true, true, true, false]);
   screen.unmount();
   client.clear();
