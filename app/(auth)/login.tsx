@@ -5,9 +5,9 @@ import { useRouter } from "expo-router";
 import { loginWithEmail, registerWithEmail, signInWithGoogleIdToken } from "../../src/services/firebase-auth";
 import { DevotionalService } from "../../src/services/devotional.service";
 import { useAuth } from "../../src/context/AuthContext";
-import { View, Text, TextInput, Pressable, ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Alert, Image } from "react-native";
+import { View, Text, TextInput, Pressable, ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Image } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { configureGoogleSignin, signInWithGoogle, statusCodes } from "../../src/services/google-signin";
+import { isGoogleSignInConfigured, signInWithGoogle, statusCodes } from "../../src/services/google-signin";
 
 export default function LoginPage() {
   const [tab, setTab] = useState<"login" | "register">("login");
@@ -17,36 +17,33 @@ export default function LoginPage() {
   const router = useRouter();
   const { user } = useAuth();
 
-  useEffect(() => { configureGoogleSignin(); }, []);
-
   const handleGoogleLogin = useCallback(async () => {
     setLoading(true);
+    setErrors({});
     try {
-      const result = await signInWithGoogle();
-      if (result.type === "success" && result.data?.idToken) {
-        await signInWithGoogleIdToken(result.data.idToken);
-        router.replace("/(tabs)");
-      } else {
-        throw new Error("No ID token received");
+      const result = await signInWithGoogle(Platform.OS);
+      if (result.type === "cancelled") return;
+      if (!result.data.idToken) throw new Error("No ID token received");
+      await signInWithGoogleIdToken(result.data.idToken);
+      router.replace("/(tabs)");
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (typeof code === "string" && /^(?:\d{1,5}|auth\/[a-z-]+)$/.test(code)) {
+        console.warn("Falha no login Google", code);
       }
-    } catch (err: any) {
-      console.log("Google login error:", err);
-      if (err.message === "GOOGLE_SIGNIN_NOT_AVAILABLE") {
-        setErrors({ general: "Google Sign-In não disponível nesta plataforma" });
-      } else if (err.code === statusCodes?.SIGN_IN_CANCELLED) {
-        setErrors({});
-      } else if (err.code === statusCodes?.IN_PROGRESS) {
+      if (code && code === statusCodes?.IN_PROGRESS) {
         setErrors({ general: "Login já em andamento" });
-      } else if (err.code === statusCodes?.PLAY_SERVICES_NOT_AVAILABLE) {
+      } else if (code && code === statusCodes?.PLAY_SERVICES_NOT_AVAILABLE) {
         setErrors({ general: "Google Play Services não disponível" });
       } else {
         setErrors({ general: "Erro ao fazer login com Google" });
       }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
-  }, []);
+  }, [router]);
 
-  useEffect(() => { if (user) router.replace("/(tabs)"); }, [user]);
+  useEffect(() => { if (user) router.replace("/(tabs)"); }, [user, router]);
 
   const validate = () => {
     const e: Record<string, string> = {};
@@ -66,7 +63,7 @@ export default function LoginPage() {
       const cred = await loginWithEmail(form.email, form.password);
       await DevotionalService.findUser({ uid: cred.user.uid, email: cred.user.email || "", displayName: cred.user.displayName || "" });
       router.replace("/(tabs)");
-    } catch (err: any) {
+    } catch {
       setErrors({ general: "Email ou senha incorretos" });
     }
     setLoading(false);
@@ -79,7 +76,7 @@ export default function LoginPage() {
       const cred = await registerWithEmail(form.email, form.password);
       await DevotionalService.saveUser({ uid: cred.user.uid, email: cred.user.email || "", displayName: form.name || cred.user.displayName || "" });
       router.replace("/(tabs)");
-    } catch (err: any) {
+    } catch {
       setErrors({ general: "Erro ao criar conta" });
     }
     setLoading(false);
@@ -126,11 +123,15 @@ export default function LoginPage() {
             <Pressable onPress={tab === "login" ? handleLogin : handleRegister} disabled={loading} style={styles.button}>
               {loading ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.buttonText}>{tab === "login" ? "Entrar" : "Registrar"}</Text>}
             </Pressable>
-            <Text style={styles.orText}>Ou</Text>
-            <Pressable onPress={handleGoogleLogin} disabled={loading} style={styles.googleButton}>
-              <Ionicons name="logo-google" size={20} color="#4285F4" style={styles.googleIcon} />
-              <Text style={styles.googleButtonText}>Entrar com Google</Text>
-            </Pressable>
+            {isGoogleSignInConfigured(Platform.OS) && (
+              <>
+                <Text style={styles.orText}>Ou</Text>
+                <Pressable onPress={handleGoogleLogin} disabled={loading} style={styles.googleButton}>
+                  <Ionicons name="logo-google" size={20} color="#4285F4" style={styles.googleIcon} />
+                  <Text style={styles.googleButtonText}>Entrar com Google</Text>
+                </Pressable>
+              </>
+            )}
           </View>
         </View>
       </ScrollView>

@@ -1,13 +1,15 @@
 {
   "cli": {
-    "version": ">= 14.0.0"
+    "version": ">= 14.0.0",
+    "appVersionSource": "remote"
   },
   "build": {
     "development": {
+      "environment": "development",
       "developmentClient": true,
       "distribution": "internal",
       "android": {
-        "buildType": "debug"
+        "buildType": "apk"
       },
       "ios": {
         "buildConfiguration": "Debug"
@@ -17,9 +19,10 @@
       }
     },
     "preview": {
+      "environment": "preview",
       "distribution": "internal",
       "android": {
-        "buildType": "release"
+        "buildType": "apk"
       },
       "ios": {
         "buildConfiguration": "Release"
@@ -28,12 +31,22 @@
         "EXPO_PUBLIC_ENVIRONMENT": "staging"
       }
     },
+    "ios-simulator": {
+      "extends": "preview",
+      "ios": {
+        "simulator": true,
+        "image": "sdk-54"
+      }
+    },
     "production": {
+      "environment": "production",
+      "distribution": "store",
       "android": {
-        "buildType": "release"
+        "buildType": "app-bundle"
       },
       "ios": {
-        "buildConfiguration": "Release"
+        "buildConfiguration": "Release",
+        "image": "sdk-54"
       },
       "env": {
         "EXPO_PUBLIC_ENVIRONMENT": "production"
@@ -44,14 +57,7 @@
   "submit": {
     "production": {
       "android": {
-        "serviceAccountKeyPath": "./path/to/google-play-service-account.json",
-        "track": "production",
-        "releaseStatus": "completed"
-      },
-      "ios": {
-        "appleId": "seu-email@apple.com",
-        "ascAppId": "ID_DO_APP_NA_APP_STORE_CONNECT",
-        "appleTeamId": "SEU_TEAM_ID"
+        "track": "internal"
       }
     }
   }
