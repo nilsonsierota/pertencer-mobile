@@ -1,4 +1,4 @@
-import { readingDays, readingLabel, loadPassages } from "../../services/reading-day";
+import { readingDate, readingDays, readingLabel, loadPassages } from "../../services/reading-day";
 
 const plan = "KDM6VrRSJd3u1NLsLUdJ";
 const chapter = (number: number, date = "2027-01-01", bookId = "ps") => ({
@@ -22,6 +22,14 @@ it("leaves all older plans and missing or invalid dates separate", () => {
   }
   for (const date of ["", "2027-02-30", "2026-01-01", "invalid"]) {
     expect(readingDays(plan, [chapter(1, date), chapter(2, date)])).toHaveLength(2);
+  }
+});
+
+it("formats the calendar day without shifting dates across time zones", () => {
+  expect(readingDate(chapter(1, "2027-01-01T00:00:00Z"))).toBe("01/01/2027");
+  expect(readingDate(chapter(2, "2027-03-15T23:30:00-04:00"))).toBe("15/03/2027");
+  for (const date of ["2026-01-01", "2027-02-29", "", "invalid"]) {
+    expect(readingDate(chapter(3, date))).toBeNull();
   }
 });
 

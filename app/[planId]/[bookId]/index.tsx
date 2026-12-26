@@ -1,6 +1,6 @@
 "use client";
 
-import { readingDays, readingLabel } from "../../../src/services/reading-day";
+import { readingDate, readingDays, readingLabel } from "../../../src/services/reading-day";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { useEffect } from "react";
 import { useAuth } from "../../../src/context/AuthContext";
@@ -70,6 +70,7 @@ export default function ChapterListPage() {
         <View style={styles.grid}>
           {days.map(day => {
             const chapter = day[0];
+            const date = grouped ? readingDate(chapter) : null;
             const isToday = day.some(item => item.isToday);
             const isDone = day.every(item => item.done);
             let bgColor = styles.chapterDefault;
@@ -91,6 +92,7 @@ export default function ChapterListPage() {
                 onPress={() => router.push(`/${planId}/${bookId}/${chapter.id}?title=${encodeURIComponent(title||'')}&chapter=${chapter.number}&bookKey=${encodeURIComponent(bookKey)}`)}
                 style={[styles.chapterButton, grouped && styles.dayButton, bgColor, borderStyle]}>
                 <Text style={[styles.chapterNumber, isDone && styles.chapterNumberDone]}>{readingLabel(day)}</Text>
+                {date && <Text style={[styles.readingDate, isDone && styles.chapterNumberDone]}>{date}</Text>}
               </Pressable>
             );
           })}
@@ -110,12 +112,13 @@ const styles = StyleSheet.create({
   list: { flex: 1, padding: 12 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 12 },
   chapterButton: { width: 50, height: 50, borderRadius: 4, alignItems: 'center', justifyContent: 'center', borderWidth: 2 },
-  dayButton: { width: 130, height: "auto", minHeight: 50, padding: 6 },
+  dayButton: { width: 130, height: "auto", minHeight: 60, padding: 6, gap: 2 },
   chapterDefault: { backgroundColor: '#6C7278' },
   chapterDone: { backgroundColor: '#189E50' },
   chapterBorderDefault: { borderColor: '#FFFFFF' },
   chapterBorderToday: { borderColor: '#c2410c', borderWidth: 2 },
   chapterBorderDone: { borderColor: '#FFFFFF' },
   chapterNumber: { fontWeight: 'bold', fontSize: 16, color: '#FFFFFF' },
+  readingDate: { fontSize: 12, fontWeight: '500', fontVariant: ['tabular-nums'], color: '#FFFFFF' },
   chapterNumberDone: { color: '#000000' },
 });
