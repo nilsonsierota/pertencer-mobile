@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { useQueryClient } from "@tanstack/react-query";
+import { Loading } from "../../../src/components/Loading";
 import { useAuth } from "../../../src/context/AuthContext";
 import { devotionalAnswerFields, DevotionalService } from "../../../src/services/devotional.service";
 import { devotionalResponseStaleTime, updateDevotionalProgressCache } from "../../../src/services/devotional-cache";
@@ -14,7 +15,10 @@ import { WebView } from "react-native-webview";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { BibleVersion, ChapterData, DevotionalProgressSnapshot, UserDevotional } from "../../../src/types";
 
-const questions = [
+import { devotional2027, loadPassages, readingLabel } from "../../../src/services/reading-day";
+import { useReadingDay, type Reading } from "../../../src/services/use-reading-day";
+
+const singleQuestions = [
   "VOCÊ VIU O AGIR DE DEUS NESSE CAPÍTULO?",
   "O QUE DEUS FALOU COM VOCÊ?",
   "O QUE EU QUERO DIZER PARA DEUS?",
@@ -23,16 +27,45 @@ const questions = [
   "QUAL MILAGRE O SENHOR FEZ POR VOCÊ HOJE? PODE SER ALGO PEQUENO OU GRANDE, UM DETALHE QUE MOSTROU O CUIDADO DELE",
 ];
 
+const dayQuestions = ["VOCÊ VIU O AGIR DE DEUS NESSES CAPÍTULOS?", ...singleQuestions.slice(1)];
+
 export default function QuestionsPage() {
+  const { user, loading } = useAuth();
+  const { planId, bookId, chapterId } = useLocalSearchParams<{ planId: string; bookId: string; chapterId: string }>();
+  if (planId === devotional2027 && loading) return <Loading />;
+  if (planId !== devotional2027 || !user) return <QuestionsContent />;
+  return <ReadingPage key={JSON.stringify([user.uid, bookId, chapterId])} userId={user.uid} bookId={bookId} chapterId={chapterId} />;
+}
+
+function ReadingPage({ userId, bookId, chapterId }: { userId: string; bookId: string; chapterId: string }) {
+  const { reading, loading, retry } = useReadingDay(userId, bookId, chapterId);
+  if (loading) return <Loading />;
+  if (!reading) return (
+    <View style={styles.loading}>
+      <Pressable onPress={() => void retry()}><Text>Não foi possível carregar. Tentar novamente</Text></Pressable>
+    </View>
+  );
+  return <QuestionsContent key={reading.day.map(c => c.id).join(",")} reading={reading} />;
+}
+
+function QuestionsContent({ reading }: { reading?: Reading }) {
+  const grouped = reading && reading.day.length > 1 ? reading : undefined;
+  const questions = grouped ? dayQuestions : singleQuestions;
+  const previous = grouped?.responses.filter(response =>
+    response.chapterId !== grouped.day[0].id && devotionalAnswerFields.some(field => response[field])
+  );
   const router = useRouter();
   const searchParams = useLocalSearchParams<{ title?: string; chapter?: string; bookKey?: string }>();
   const title = searchParams.title;
-  const chapter = searchParams.chapter;
+  const chapter = reading ? readingLabel(reading.day) : searchParams.chapter;
+  const numbers = reading?.day.map(c => c.number).join(",") ?? (chapter && String(parseInt(chapter, 10)));
+  const responses = grouped?.responses;
+  const dayDone = grouped?.day.every(c => responses?.some(row => row.chapterId === c.id && row.done));
   const bookKey = searchParams.bookKey;
   const params = useLocalSearchParams<{ planId: string; bookId: string; chapterId: string }>();
   const planId = params.planId;
   const bookId = params.bookId;
-  const chapterId = params.chapterId;
+  const chapterId = reading?.day[0].id ?? params.chapterId;
 
   const { user, loading: authLoading } = useAuth();
   const userId: string | undefined = user?.uid;
@@ -54,7 +87,7 @@ export default function QuestionsPage() {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
   const [bibleVersion, setBibleVersion] = useState<BibleVersion>(BIBLE_VERSIONS[0]);
-  const [bibleChapter, setBibleChapter] = useState<ChapterData | null>(null);
+  const [passages, setPassages] = useState<ChapterData[] | null>(null);
   const [bibleLoading, setBibleLoading] = useState(false);
   const [showVersionModal, setShowVersionModal] = useState(false);
 
@@ -72,22 +105,25 @@ export default function QuestionsPage() {
     if (!userId || !chapterId) return;
     let active = true;
     setLoadFailed(false);
-    queryClient.fetchQuery({
-      queryKey: ["userDevotional", userId, chapterId],
-      queryFn: () => DevotionalService.getUserDevotional(userId, chapterId),
-      staleTime: devotionalResponseStaleTime,
-      retry: false,
-    }).then(devotional => {
+    const answerRequest = responses
+      ? Promise.resolve(responses.find(row => row.chapterId === chapterId) ?? null)
+      : queryClient.fetchQuery({
+          queryKey: ["userDevotional", userId, chapterId],
+          queryFn: () => DevotionalService.getUserDevotional(userId, chapterId),
+          staleTime: devotionalResponseStaleTime,
+          retry: false,
+        });
+    answerRequest.then(devotional => {
       if (!active) return;
       doneEdited.current = false;
       setAnswers(devotionalAnswerFields.map(field => devotional?.[field] ?? ""));
-      setIsDone(devotional?.done ?? false);
+      setIsDone(dayDone ?? devotional?.done ?? false);
       setLoadedResponse({ userId, chapterId, devotional });
     }).catch(() => {
       if (active) setLoadFailed(true);
     });
     return () => { active = false; };
-  }, [userId, chapterId, queryClient, loadAttempt]);
+  }, [userId, chapterId, queryClient, loadAttempt, responses, dayDone]);
 
   useEffect(() => {
     BibleService.getSavedVersion().then(v => setBibleVersion(v));
@@ -95,14 +131,18 @@ export default function QuestionsPage() {
 
   useEffect(() => {
     const bookName = bookKey || (title ? title.toString().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "") : null);
-    if (!bookName || !chapter) return;
+    if (!bookName || !numbers) return;
+    let active = true;
     setBibleLoading(true);
-    const chapterNum = parseInt(chapter as string, 10);
-    BibleService.getChapter(bookName, chapterNum, bibleVersion.id).then(data => {
-      setBibleChapter(data);
+    loadPassages(numbers.split(",").map(Number), number =>
+      BibleService.getChapter(bookName, number, bibleVersion.id)
+    ).catch(() => null).then(data => {
+      if (!active) return;
+      setPassages(data);
       setBibleLoading(false);
     });
-  }, [bookKey, title, chapter, bibleVersion.id]);
+    return () => { active = false; };
+  }, [bookKey, title, numbers, bibleVersion.id]);
 
   const handleAnswerChange = (index: number, value: string) => {
     setAnswers(prev => { const u = [...prev]; u[index] = value; return u; });
@@ -130,7 +170,15 @@ export default function QuestionsPage() {
       let devotional: UserDevotional;
       let progress: DevotionalProgressSnapshot | null;
       let conflict = false;
-      if (existing) {
+      if (grouped) {
+        const saved = await DevotionalService.saveReadingDay(
+          planId, grouped.day, userId, grouped.responses, answered,
+          doneEdited.current ? isDone : undefined,
+        );
+        ({ devotional, progress } = saved);
+        queryClient.setQueryData(["readingResponses", userId, bookId, grouped.day.map(c => c.id)],
+          saved.responses);
+      } else if (existing) {
         const updates: Partial<UserDevotional> = {};
         for (const field of devotionalAnswerFields) {
           if (answered[field] !== (existing[field] ?? "")) updates[field] = answered[field];
@@ -344,7 +392,7 @@ export default function QuestionsPage() {
       </Pressable>
 
       <ScrollView style={styles.content} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.scrollContent}>
-        {!bibleLoading && bibleChapter && bibleChapter.verses.length > 0 && (
+        {!bibleLoading && passages && (
           <View style={styles.bibleSection}>
 <WebView
                 source={{
@@ -360,8 +408,9 @@ export default function QuestionsPage() {
                       </style>
                     </head>
                     <body>
-                      <div class="ref">${bibleChapter.bookName} ${bibleChapter.chapter}</div>
+                      ${passages.map(bibleChapter => `<div class="ref">${bibleChapter.bookName} ${bibleChapter.chapter}</div>
                       ${bibleChapter.verses.map(v => `<div class="verse"><span class="vn">${v.verse}</span>${v.text}</div>`).join('')}
+                      `).join("")}
                     </body>
                     </html>
                   `
@@ -376,12 +425,22 @@ export default function QuestionsPage() {
             <Text style={styles.bibleLoadingText}>Carregando texto bíblico...</Text>
           </View>
         )}
-        {!bibleLoading && !bibleChapter && (
+        {!bibleLoading && !passages && (
           <View style={styles.bibleError}>
             <Text style={styles.bibleErrorText}>Erro ao carregar a bíblia.</Text>
           </View>
         )}
 
+        {previous?.map(row => (
+          <View key={row.chapterId} style={styles.question}>
+            <Text style={styles.questionsTitle}>Respostas anteriores de {title} {grouped?.day.find(c => c.id === row.chapterId)?.number}</Text>
+            {devotionalAnswerFields.map((field, i) => row[field] ? (
+              <View key={field} style={styles.question}>
+                <Text style={styles.questionText}>{singleQuestions[i]}</Text><Text>{row[field]}</Text>
+              </View>
+            ) : null)}
+          </View>
+        ))}
         <Text style={styles.questionsTitle}>REFLEXÃO</Text>
         {questions.map((q, i) => (
           <View key={i} style={styles.question}>

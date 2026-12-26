@@ -1,5 +1,6 @@
 "use client";
 
+import { readingDays, readingLabel } from "../../../src/services/reading-day";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { useEffect } from "react";
 import { useAuth } from "../../../src/context/AuthContext";
@@ -52,6 +53,9 @@ export default function ChapterListPage() {
     return <Loading />;
   }
 
+  const days = readingDays(planId, chapters);
+  const grouped = days.some(day => day.length > 1);
+
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.header}>
@@ -64,9 +68,10 @@ export default function ChapterListPage() {
       </View>
       <ScrollView style={styles.list}>
         <View style={styles.grid}>
-          {chapters.map((chapter) => {
-            const isToday = chapter.isToday || false;
-            const isDone = chapter.done || false;
+          {days.map(day => {
+            const chapter = day[0];
+            const isToday = day.some(item => item.isToday);
+            const isDone = day.every(item => item.done);
             let bgColor = styles.chapterDefault;
             let borderStyle = styles.chapterBorderDefault;
             if (isToday && isDone) {
@@ -84,8 +89,8 @@ export default function ChapterListPage() {
             return (
               <Pressable key={chapter.id}
                 onPress={() => router.push(`/${planId}/${bookId}/${chapter.id}?title=${encodeURIComponent(title||'')}&chapter=${chapter.number}&bookKey=${encodeURIComponent(bookKey)}`)}
-                style={[styles.chapterButton, bgColor, borderStyle]}>
-                <Text style={[styles.chapterNumber, isDone && styles.chapterNumberDone]}>{chapter.number}</Text>
+                style={[styles.chapterButton, grouped && styles.dayButton, bgColor, borderStyle]}>
+                <Text style={[styles.chapterNumber, isDone && styles.chapterNumberDone]}>{readingLabel(day)}</Text>
               </Pressable>
             );
           })}
@@ -105,6 +110,7 @@ const styles = StyleSheet.create({
   list: { flex: 1, padding: 12 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 12 },
   chapterButton: { width: 50, height: 50, borderRadius: 4, alignItems: 'center', justifyContent: 'center', borderWidth: 2 },
+  dayButton: { width: 130, height: "auto", minHeight: 50, padding: 6 },
   chapterDefault: { backgroundColor: '#6C7278' },
   chapterDone: { backgroundColor: '#189E50' },
   chapterBorderDefault: { borderColor: '#FFFFFF' },

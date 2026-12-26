@@ -1,3 +1,4 @@
+import { devotional2027, readingDays } from "./reading-day";
 import { db } from "./firebase";
 import { getCachedCatalog, type CatalogRecords } from "./catalog.client";
 import { getTodayDateKey } from "./devotional-cache";
@@ -190,6 +191,92 @@ async function syncUserBookProgress(
 }
 
 export const DevotionalService = {
+  async getReadingResponses(userId: string, day: Chapter[]): Promise<UserDevotional[]> {
+    const rows = await getUserDevotionalsForChapterIds(userId, day.map(c => c.id));
+    return rows.map(row => ({
+      ...row.data(), id: row.id, done: normalizeDone(row.data().done),
+    } as UserDevotional));
+  },
+
+  async saveReadingDay(
+    planId: string,
+    day: Chapter[],
+    userId: string,
+    responses: UserDevotional[],
+    answers: Record<typeof devotionalAnswerFields[number], string>,
+    done: boolean | undefined,
+  ): Promise<{ devotional: UserDevotional; progress: DevotionalProgressSnapshot; responses: UserDevotional[] }> {
+    const groups = readingDays(planId, day);
+    if (!db || planId !== devotional2027 || day.length < 2 || groups.length !== 1 ||
+      new Set(day.map(c => c.id)).size !== day.length) {
+      throw new Error("Invalid reading day");
+    }
+    const chapters = groups[0];
+    const bookId = chapters[0].bookId;
+    const progressRef = doc(db, "userBookProgress", userId + "_" + bookId);
+    const existing = new Map(responses.map(row => [row.chapterId, row]));
+    const refs = chapters.map(({ id }) =>
+      doc(db!, "userDevotionals", existing.get(id)?.id ?? userId.length + "_" + userId + id)
+    );
+    const bookRef = doc(db, "books", bookId);
+    return runTransaction(db, async transaction => {
+      const [book, summary, ...snapshots] = await Promise.all(
+        [bookRef, progressRef, ...refs].map(ref => transaction.get(ref))
+      );
+      const current = summary.data();
+      if (book.data()?.planId !== planId || !current || !hasFreshDoneChapterIds(current)) {
+        throw new Error("Reading day needs refresh");
+      }
+      const completed = new Set<string>(current.doneChapterIds);
+      const before = completed.size;
+      const now = new Date().toISOString();
+      const saved: UserDevotional[] = [];
+      chapters.forEach(({ id: chapterId }, index) => {
+        const old = snapshots[index].data();
+        const expected = existing.get(chapterId);
+        if (Boolean(expected) !== Boolean(old) || old?.updatedAt !== expected?.updatedAt ||
+          (old && (old.userId !== userId || old.chapterId !== chapterId || (old.bookId && old.bookId !== bookId)))) {
+          throw new Error("Reading response changed");
+        }
+        const isDone = done ?? completed.has(chapterId);
+        if (isDone) completed.add(chapterId);
+        else completed.delete(chapterId);
+        const record = {
+          id: refs[index].id, userId, bookId, chapterId, done: isDone,
+          createdAt: old?.createdAt ?? now, updatedAt: now,
+        };
+        if (index === 0) {
+          const primary = { ...record, ...answers };
+          transaction.set(refs[index], primary, { merge: true });
+          saved.push(primary);
+        } else if (expected) {
+          if (done !== undefined && expected.done !== done) {
+            transaction.set(refs[index], record, { merge: true });
+            saved.push({ ...expected, ...record });
+          } else {
+            saved.push(expected);
+          }
+        } else if (done) {
+          const marker = {
+            ...record, answerOne: "", answerTwo: "", answerThree: "", answerFour: "", answerFive: "", answerSix: "",
+          };
+          transaction.set(refs[index], marker);
+          saved.push(marker);
+        }
+      });
+      const progress = {
+        bookId,
+        doneCount: Math.max(completed.size, (current.doneCount ?? 0) + completed.size - before),
+        totalCount: current.totalCount ?? 0,
+        doneChapterIds: [...completed],
+      };
+      transaction.set(progressRef, {
+        ...progress, doneChapterIdsSyncedAt: now, updatedAt: now, syncedAt: now,
+      }, { merge: true });
+      return { devotional: saved[0], progress, responses: saved };
+    });
+  },
+
   async getPlans(): Promise<Plan[]> {
     try {
       if (!db) return [];
