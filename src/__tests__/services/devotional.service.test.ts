@@ -40,6 +40,54 @@ function snapshot(docs: { id: string; data: () => Record<string, unknown> }[]) {
 describe("DevotionalService Firestore progress", () => {
   const originalFetch = global.fetch;
 
+
+  it("saves one reflection, preserves previous answers and counts each chapter once", async () => {
+    const plan = "KDM6VrRSJd3u1NLsLUdJ";
+    const day = [1, 2, 3].map(number => ({
+      id: String(number), number, bookId: "ps", title: "", devotionalDate: "2027-01-01",
+      done: false, isToday: true, createdAt: "", updatedAt: "",
+    }));
+    const previous = {
+      id: "legacy", userId: "u", bookId: "ps", chapterId: "2", done: true,
+      answerOne: "anterior", answerTwo: "", answerThree: "", answerFour: "", answerFive: "",
+      createdAt: "old", updatedAt: "old",
+    };
+    const documents = new Map<string, Record<string, unknown>>([
+      ["ps", { planId: plan }],
+      ["legacy", previous],
+      ["u_ps", { doneCount: 1, totalCount: 150, doneChapterIds: ["2"], doneChapterIdsVersion: 1,
+        updatedAt: "old", doneChapterIdsSyncedAt: "old" }],
+    ]);
+    const transaction = {
+      get: async ({ id }: { id: string }) => ({
+        id, exists: () => documents.has(id), data: () => documents.get(id),
+      }),
+      set: ({ id }: { id: string }, data: Record<string, unknown>) =>
+        documents.set(id, { ...documents.get(id), ...data }),
+    };
+    const save = async (done?: boolean) => {
+      firestoreMocks.runTransaction.mockImplementationOnce(
+        async (_db, callback) => callback(transaction as never)
+      );
+      const responses = [...documents.values()].filter(row => row.chapterId);
+      return DevotionalService.saveReadingDay(plan, day, "u", responses as unknown as typeof previous[], {
+        answerOne: "dia", answerTwo: "2", answerThree: "3", answerFour: "4", answerFive: "5", answerSix: "6",
+      }, done);
+    };
+    expect((await save()).progress.doneCount).toBe(1);
+    expect(documents.has("1_u3")).toBe(false);
+    expect((await save(true)).progress.doneCount).toBe(3);
+    expect((await save(true)).progress.doneCount).toBe(3);
+    expect(documents.get("1_u1")?.answerOne).toBe("dia");
+    expect(documents.get("legacy")?.answerOne).toBe("anterior");
+    expect(documents.get("1_u3")?.answerOne).toBeFalsy();
+    expect((await save(false)).progress.doneCount).toBe(0);
+    expect(documents.get("legacy")?.answerOne).toBe("anterior");
+    documents.get("u_ps")!.doneChapterIdsVersion = 0;
+    await expect(save(true)).rejects.toThrow();
+    expect(documents.get("1_u1")?.done).toBe(false);
+  });
+
   beforeEach(() => {
     jest.clearAllMocks();
     app.options.projectId = "pertencer-abf24";
