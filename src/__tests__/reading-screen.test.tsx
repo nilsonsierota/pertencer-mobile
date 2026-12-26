@@ -55,8 +55,8 @@ it("groups only the first three chapters, displays all passages and saves one re
   client.setQueryData(["chapters", "ps", "reader"], mockChapters);
   const screen = render(<QueryClientProvider client={client}><ChapterListPage /></QueryClientProvider>);
   expect(screen.getByText("1, 2 e 3")).toBeTruthy();
-  expect(screen.getByText("02/01/2027")).toBeTruthy();
-  fireEvent.press(screen.getByText("01/01/2027"));
+  expect(screen.getByText("02/01")).toBeTruthy();
+  fireEvent.press(screen.getByText("01/01"));
   expect(mockRouter.push).toHaveBeenCalledWith(expect.stringContaining("/ps/1?"));
   expect(screen.getByText("4")).toBeTruthy();
   screen.rerender(<QueryClientProvider client={client}><QuestionsPage /></QueryClientProvider>);

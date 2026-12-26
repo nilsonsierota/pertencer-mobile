@@ -12,7 +12,7 @@ function calendarDay(chapter: Chapter): string | null {
 
 export function readingDate(chapter: Chapter): string | null {
   const date = calendarDay(chapter);
-  return date ? date.split("-").reverse().join("/") : null;
+  return date ? date.split("-").slice(1).reverse().join("/") : null;
 }
 
 export function readingDays(planId: string, chapters: Chapter[]): Chapter[][] {
